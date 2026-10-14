@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -89,4 +91,58 @@ func DecodeJoinCode(code string) (*HubInfo, error) {
 		return nil, fmt.Errorf("join code missing hub_url or token")
 	}
 	return &info, nil
+}
+
+// DetectAdvertiseHost returns the machine's Tailscale IPv4 if available, else the first non-loopback IPv4, else 127.0.0.1.
+func DetectAdvertiseHost() string {
+	if out, err := exec.Command("tailscale", "ip", "-4").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			ip := strings.TrimSpace(line)
+			if net.ParseIP(ip) != nil {
+				return ip
+			}
+		}
+	}
+	// Fallback: check local interfaces (including Tailscale 100.64.0.0/10 even if CLI isn't on PATH).
+	var fallback string
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP.IsLoopback() {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil {
+				continue
+			}
+			// Tailscale CGNAT range 100.64.0.0/10
+			if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+				return v4.String()
+			}
+			if fallback == "" {
+				fallback = v4.String()
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+// ListenWithFallback tries preferredAddr; if that port is busy, binds an ephemeral free port on the same host.
+func ListenWithFallback(preferredAddr string) (net.Listener, int, error) {
+	ln, err := net.Listen("tcp", preferredAddr)
+	if err != nil {
+		host, _, splitErr := net.SplitHostPort(preferredAddr)
+		if splitErr != nil {
+			host = "0.0.0.0"
+		}
+		ln, err = net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	return ln, tcpAddr.Port, nil
 }
