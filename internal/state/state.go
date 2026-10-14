@@ -1,9 +1,14 @@
 package state
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // HubInfo is written by `hydra hub` to ~/.local/state/hydra/hub.json so local workers,
@@ -54,6 +59,34 @@ func LoadHubInfo() (*HubInfo, error) {
 	var info HubInfo
 	if err := json.Unmarshal(b, &info); err != nil {
 		return nil, err
+	}
+	return &info, nil
+}
+
+func GenerateToken() string {
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// EncodeJoinCode produces a compact copy-pasteable token for `hydra join <code>` on remote machines.
+func EncodeJoinCode(info HubInfo) string {
+	payload, _ := json.Marshal(HubInfo{HubURL: info.HubURL, Token: info.Token})
+	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+// DecodeJoinCode decodes a join code produced by EncodeJoinCode.
+func DecodeJoinCode(code string) (*HubInfo, error) {
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(code))
+	if err != nil {
+		return nil, fmt.Errorf("invalid join code: %w", err)
+	}
+	var info HubInfo
+	if err := json.Unmarshal(b, &info); err != nil {
+		return nil, fmt.Errorf("invalid join payload: %w", err)
+	}
+	if info.HubURL == "" || info.Token == "" {
+		return nil, fmt.Errorf("join code missing hub_url or token")
 	}
 	return &info, nil
 }
