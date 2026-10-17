@@ -237,3 +237,90 @@ type TaskEvent struct {
 	Payload   string    `json:"payload"`
 	CreatedAt time.Time `json:"created_at"`
 }
+
+type RegisterWorkerRequest struct {
+	WorkerID      string   `json:"worker_id"`
+	Hostname      string   `json:"hostname"`
+	SupportedCLIs []string `json:"supported_clis"`
+	Tags          []string `json:"tags"`
+	Version       string   `json:"version,omitempty"`
+}
+
+type HeartbeatRequest struct {
+	WorkerID string       `json:"worker_id"`
+	TaskID   string       `json:"task_id,omitempty"`
+	Status   WorkerStatus `json:"status,omitempty"`
+}
+
+type HeartbeatResponse struct {
+	OK             bool           `json:"ok"`
+	LeaseExpiresAt *time.Time     `json:"lease_expires_at,omitempty"`
+	PendingSteers  []SteerMessage `json:"pending_steers,omitempty"`
+	CancelTask     bool           `json:"cancel_task,omitempty"`
+}
+
+type DispatchTaskRequest struct {
+	Title            string          `json:"title"`
+	Prompt           string          `json:"prompt"`
+	RequiredTags     []string        `json:"required_tags,omitempty"`
+	FallbackTags     [][]string      `json:"fallback_tags,omitempty"`
+	Model            string          `json:"model,omitempty"`
+	Priority         int             `json:"priority,omitempty"`
+	MaxRetries       int             `json:"max_retries,omitempty"`
+	MaxReviewRounds  int             `json:"max_review_rounds,omitempty"`
+	MaxCIFixAttempts int             `json:"max_ci_fix_attempts,omitempty"`
+	MaxSpendUSD      float64         `json:"max_spend_usd,omitempty"`
+	BaseBranch       string          `json:"base_branch,omitempty"`
+	Repo             string          `json:"repo,omitempty"`
+	RepoURL          string          `json:"repo_url,omitempty"`
+	Pipeline         []PipelineStage `json:"pipeline,omitempty"`
+	DependsOn        []string        `json:"depends_on,omitempty"`
+	TargetFiles      []string        `json:"target_files,omitempty"`
+	VerifyCommand    string          `json:"verify_command,omitempty"`
+	IntegrationOf    []string        `json:"integration_of,omitempty"`
+	SourceIssue      int             `json:"source_issue,omitempty"`
+}
+
+// DAGTaskSpec defines one node in an atomic multi-task DAG dispatch.
+type DAGTaskSpec struct {
+	Ref           string          `json:"ref"` // local symbolic ID referenced by depends_on
+	Title         string          `json:"title"`
+	Prompt        string          `json:"prompt"`
+	RequiredTags  []string        `json:"required_tags,omitempty"`
+	BaseBranch    string          `json:"base_branch,omitempty"`
+	Repo          string          `json:"repo,omitempty"`
+	RepoURL       string          `json:"repo_url,omitempty"`
+	Pipeline      []PipelineStage `json:"pipeline,omitempty"`
+	DependsOn     []string        `json:"depends_on,omitempty"` // symbolic refs or existing task IDs
+	TargetFiles   []string        `json:"target_files,omitempty"`
+	VerifyCommand string          `json:"verify_command,omitempty"`
+}
+
+type DispatchDAGRequest struct {
+	BaseBranch string        `json:"base_branch,omitempty"`
+	Repo       string        `json:"repo,omitempty"`
+	RepoURL    string        `json:"repo_url,omitempty"`
+	Tasks      []DAGTaskSpec `json:"tasks"`
+}
+
+// RuntimeConfig holds mutable Hub defaults (switched live by the agent via MCP `set_repo` / `set_default_tags` / budget / fallback).
+type RuntimeConfig struct {
+	Repo             string   `json:"repo,omitempty"`
+	RepoURL          string   `json:"repo_url,omitempty"`
+	BaseBranch       string   `json:"base_branch,omitempty"`
+	DefaultTags      []string `json:"default_tags"`
+	DefaultModel     string   `json:"default_model,omitempty"`
+	FallbackOrder    []string `json:"fallback_order,omitempty"`
+	RoutingPolicy    string   `json:"routing_policy,omitempty"` // balanced, cheapest, highest_capacity
+	MaxSpendUSD      float64  `json:"max_spend_usd,omitempty"`
+	SpentUSD         float64  `json:"spent_usd,omitempty"`
+	MaxTokens        int64    `json:"max_tokens,omitempty"`
+	InputTokens      int64    `json:"input_tokens,omitempty"`
+	OutputTokens     int64    `json:"output_tokens,omitempty"`
+	IssueIntakeLabel string   `json:"issue_intake_label,omitempty"`
+}
+
+type DispatchDAGResponse struct {
+	Tasks  []Task            `json:"tasks"`
+	RefMap map[string]string `json:"ref_map"` // symbolic ref -> generated task_id
+}
