@@ -1,5 +1,9 @@
 package protocol
 
+import (
+	"time"
+)
+
 // TaskState represents the deterministic lifecycle state of a task (FR-05).
 type TaskState string
 
@@ -115,4 +119,121 @@ type ReviewResult struct {
 	Verdict  ReviewVerdict   `json:"verdict"`
 	Summary  string          `json:"summary"`
 	Comments []ReviewComment `json:"comments,omitempty"`
+}
+
+// Worker describes a registered remote worker listener (FR-04).
+type Worker struct {
+	ID               string       `json:"worker_id"`
+	Hostname         string       `json:"hostname"`
+	SupportedCLIs    []string     `json:"supported_clis"`
+	Tags             []string     `json:"tags"`
+	Model            string       `json:"model,omitempty"`
+	Profile          string       `json:"profile,omitempty"`
+	Version          string       `json:"version,omitempty"`
+	SubscriptionTier string       `json:"subscription_tier,omitempty"`
+	MaxSpendUSD      float64      `json:"max_spend_usd,omitempty"`
+	SpentUSD         float64      `json:"spent_usd,omitempty"`
+	MaxTokens        int64        `json:"max_tokens,omitempty"`
+	InputTokens      int64        `json:"input_tokens,omitempty"`
+	OutputTokens     int64        `json:"output_tokens,omitempty"`
+	CooldownCount    int          `json:"cooldown_count,omitempty"`
+	TasksCompleted   int          `json:"tasks_completed,omitempty"`
+	TasksFailed      int          `json:"tasks_failed,omitempty"`
+	Status           WorkerStatus `json:"status"`
+	CurrentTaskID    string       `json:"current_task_id,omitempty"`
+	CooldownUntil    *time.Time   `json:"cooldown_until,omitempty"`
+	LastHeartbeat    time.Time    `json:"last_heartbeat"`
+	RegisteredAt     time.Time    `json:"registered_at"`
+}
+
+// Task describes an orchestrated unit of work managed by the Hub.
+type Task struct {
+	ID                    string          `json:"task_id"`
+	Title                 string          `json:"title"`
+	Prompt                string          `json:"prompt"`
+	RequiredTags          []string        `json:"required_tags"`
+	FallbackTags          [][]string      `json:"fallback_tags,omitempty"`
+	FallbackIndex         int             `json:"fallback_index,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	Priority              int             `json:"priority,omitempty"`
+	MaxRetries            int             `json:"max_retries,omitempty"`
+	RetryCount            int             `json:"retry_count,omitempty"`
+	MaxSpendUSD           float64         `json:"max_spend_usd,omitempty"`
+	SpentUSD              float64         `json:"spent_usd,omitempty"`
+	InputTokens           int64           `json:"input_tokens,omitempty"`
+	OutputTokens          int64           `json:"output_tokens,omitempty"`
+	BaseBranch            string          `json:"base_branch"`
+	Repo                  string          `json:"repo,omitempty"`
+	RepoURL               string          `json:"repo_url,omitempty"`
+	Pipeline              []PipelineStage `json:"pipeline"`
+	DependsOn             []string        `json:"depends_on,omitempty"`
+	IntegrationOf         []string        `json:"integration_of,omitempty"`
+	SourceIssue           int             `json:"source_issue,omitempty"`
+	CurrentStage          int             `json:"current_stage"`
+	State                 TaskState       `json:"state"`
+	AssignedWorkerID      string          `json:"assigned_worker_id,omitempty"`
+	ImplementedByWorkerID string          `json:"implemented_by_worker_id,omitempty"`
+	ReviewedByWorkerID    string          `json:"reviewed_by_worker_id,omitempty"`
+	ReviewedCommitSHA     string          `json:"reviewed_commit_sha,omitempty"`
+	ReviewStatus          string          `json:"review_status,omitempty"`
+	ReviewRounds          int             `json:"review_rounds,omitempty"`
+	MaxReviewRounds       int             `json:"max_review_rounds,omitempty"`
+	CIFixAttempts         int             `json:"ci_fix_attempts,omitempty"`
+	MaxCIFixAttempts      int             `json:"max_ci_fix_attempts,omitempty"`
+	LeaseExpiresAt        *time.Time      `json:"lease_expires_at,omitempty"`
+	Branch                string          `json:"branch,omitempty"`
+	LastCommitSHA         string          `json:"last_commit_sha,omitempty"`
+	LastCheckpointSHA     string          `json:"last_checkpoint_sha,omitempty"`
+	MergeCommitSHA        string          `json:"merge_commit_sha,omitempty"`
+	TargetFiles           []string        `json:"target_files,omitempty"`
+	ChangedFiles          []string        `json:"changed_files,omitempty"`
+	VerifyCommand         string          `json:"verify_command,omitempty"`
+	PRNumber              int             `json:"pr_number,omitempty"`
+	PRURL                 string          `json:"pr_url,omitempty"`
+	CIStatus              string          `json:"ci_status,omitempty"`
+	DeploymentStatus      string          `json:"deployment_status,omitempty"`
+	Summary               string          `json:"summary,omitempty"`
+	LastError             string          `json:"last_error,omitempty"`
+	SessionID             string          `json:"session_id,omitempty"`
+	NeedsRebase           bool            `json:"needs_rebase,omitempty"`
+	CreatedAt             time.Time       `json:"created_at"`
+	UpdatedAt             time.Time       `json:"updated_at"`
+}
+
+// ActiveStage returns the current pipeline stage if within bounds.
+func (t *Task) ActiveStage() *PipelineStage {
+	if len(t.Pipeline) == 0 || t.CurrentStage < 0 || t.CurrentStage >= len(t.Pipeline) {
+		return nil
+	}
+	return &t.Pipeline[t.CurrentStage]
+}
+
+// ActiveRequiredTags returns the capability tags required for the task's current stage.
+func (t *Task) ActiveRequiredTags() []string {
+	if st := t.ActiveStage(); st != nil && len(st.RequiredTags) > 0 {
+		return st.RequiredTags
+	}
+	return t.RequiredTags
+}
+
+// SteerMessage is a durable steer instruction queued in SQLite until ACKed (FR-20).
+type SteerMessage struct {
+	ID             int64      `json:"id"`
+	TaskID         string     `json:"task_id"`
+	TargetWorkerID string     `json:"target_worker_id,omitempty"`
+	Sender         string     `json:"sender"`
+	Message        string     `json:"message"`
+	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
+	AckedAt        *time.Time `json:"acked_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// TaskEvent records durable audit history for a task.
+type TaskEvent struct {
+	ID        int64     `json:"id"`
+	TaskID    string    `json:"task_id"`
+	EventType string    `json:"event_type"`
+	Actor     string    `json:"actor"`
+	Payload   string    `json:"payload"`
+	CreatedAt time.Time `json:"created_at"`
 }
