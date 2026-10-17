@@ -57,3 +57,62 @@ func ValidTransition(from, to TaskState) bool {
 		return false
 	}
 }
+
+// WorkerStatus represents the availability state of a remote worker.
+type WorkerStatus string
+
+const (
+	WorkerStatusOnline   WorkerStatus = "ONLINE"
+	WorkerStatusBusy     WorkerStatus = "BUSY"
+	WorkerStatusCooldown WorkerStatus = "COOLDOWN"
+	WorkerStatusPaused   WorkerStatus = "PAUSED"
+	WorkerStatusOffline  WorkerStatus = "OFFLINE"
+)
+
+// SignalType represents the 4 normalized worker signals (FR-11).
+type SignalType string
+
+const (
+	SignalWorking    SignalType = "WORKING"
+	SignalNeedsInput SignalType = "NEEDS_INPUT"
+	SignalCooldown   SignalType = "COOLDOWN"
+	SignalSubmitted  SignalType = "SUBMITTED"
+)
+
+// StageKind identifies the role of a pipeline stage (FR-08).
+type StageKind string
+
+const (
+	StageImplement StageKind = "implement"
+	StageReview    StageKind = "review"
+	StageMerge     StageKind = "merge"
+)
+
+// PipelineStage defines one stage in a multi-stage task pipeline.
+type PipelineStage struct {
+	Kind         StageKind `json:"kind"`
+	RequiredTags []string  `json:"required_tags,omitempty"`
+	Prompt       string    `json:"prompt,omitempty"`
+}
+
+// ReviewVerdict represents structured output from a review stage (FR-19).
+type ReviewVerdict string
+
+const (
+	VerdictApproved         ReviewVerdict = "APPROVED"
+	VerdictChangesRequested ReviewVerdict = "CHANGES_REQUESTED"
+)
+
+// ReviewComment is a structured file/line review finding.
+type ReviewComment struct {
+	File    string `json:"file,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Comment string `json:"comment"`
+}
+
+// ReviewResult is returned by a reviewer worker upon completing a review stage.
+type ReviewResult struct {
+	Verdict  ReviewVerdict   `json:"verdict"`
+	Summary  string          `json:"summary"`
+	Comments []ReviewComment `json:"comments,omitempty"`
+}
