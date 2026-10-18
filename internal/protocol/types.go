@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"time"
 )
 
@@ -323,4 +324,87 @@ type RuntimeConfig struct {
 type DispatchDAGResponse struct {
 	Tasks  []Task            `json:"tasks"`
 	RefMap map[string]string `json:"ref_map"` // symbolic ref -> generated task_id
+}
+
+type ClaimTaskRequest struct {
+	WorkerID string `json:"worker_id"`
+}
+
+type ClaimTaskResponse struct {
+	Task          *Task             `json:"task,omitempty"`
+	PendingSteers []SteerMessage    `json:"pending_steers,omitempty"`
+	Transcript    []TranscriptEntry `json:"transcript,omitempty"`
+	Model         string            `json:"model,omitempty"`
+}
+
+type WorkerSignalRequest struct {
+	WorkerID         string        `json:"worker_id"`
+	TaskID           string        `json:"task_id"`
+	Signal           SignalType    `json:"signal"`
+	Message          string        `json:"message,omitempty"`
+	Branch           string        `json:"branch,omitempty"`
+	CommitSHA        string        `json:"commit_sha,omitempty"`
+	TestsRun         string        `json:"tests_run,omitempty"`
+	SessionID        string        `json:"session_id,omitempty"`
+	CostUSD          float64       `json:"cost_usd,omitempty"`
+	InputTokens      int64         `json:"input_tokens,omitempty"`
+	OutputTokens     int64         `json:"output_tokens,omitempty"`
+	ChangedFiles     []string      `json:"changed_files,omitempty"`
+	CheckpointReason string        `json:"checkpoint_reason,omitempty"`
+	CheckpointError  string        `json:"checkpoint_error,omitempty"`
+	Transient        bool          `json:"transient,omitempty"`
+	Provider         string        `json:"provider,omitempty"`
+	RetryAfter       *time.Time    `json:"retry_after,omitempty"`
+	Review           *ReviewResult `json:"review,omitempty"`
+	Failed           bool          `json:"failed,omitempty"`
+}
+
+type SteerTaskRequest struct {
+	Sender  string `json:"sender,omitempty"`
+	Message string `json:"message"`
+}
+
+type AckSteerRequest struct {
+	WorkerID string `json:"worker_id"`
+	SteerID  int64  `json:"steer_id"`
+}
+
+type ApproveMergeRequest struct {
+	MergeMethod string `json:"merge_method,omitempty"` // squash, merge, rebase
+	Force       bool   `json:"force,omitempty"`
+}
+
+type HandoffNoteRequest struct {
+	Author string `json:"author"`
+	Note   string `json:"note"`
+}
+
+type WSMessageType string
+
+const (
+	WSTypeSteer        WSMessageType = "steer"
+	WSTypeCancel       WSMessageType = "cancel"
+	WSTypeTaskAssigned WSMessageType = "task_assigned"
+	WSTypeAckSteer     WSMessageType = "ack_steer"
+	WSTypeHeartbeat    WSMessageType = "heartbeat"
+	WSTypePing         WSMessageType = "ping"
+	WSTypePong         WSMessageType = "pong"
+	WSTypeWake         WSMessageType = "wake"
+	WSTypeVibeMessage  WSMessageType = "vibe_message"
+	WSTypeConfigUpdate WSMessageType = "config_update"
+)
+
+type WSEnvelope struct {
+	Type    WSMessageType   `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+// TranscriptEntry stores normalized conversation turns for cross-provider history transfer & inspection.
+type TranscriptEntry struct {
+	ID        int64     `json:"id"`
+	TaskID    string    `json:"task_id"`
+	Provider  string    `json:"provider"`
+	Role      string    `json:"role"` // "user", "assistant", "system", "steer"
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
 }
