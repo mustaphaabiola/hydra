@@ -399,6 +399,47 @@ type WSEnvelope struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
+// FileReservation locks a file or directory path for a task/worker to prevent overlapping edits.
+type FileReservation struct {
+	Path      string    `json:"path"`
+	WorkerID  string    `json:"worker_id"`
+	TaskID    string    `json:"task_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PeerMessage is a direct or broadcast `.vibe` message between agents with confirmed consumption.
+type PeerMessage struct {
+	ID            int64      `json:"id"`
+	From          string     `json:"from"`
+	Source        string     `json:"source,omitempty"` // server-assigned origin: "worker", "mcp", "hub", "api"
+	To            string     `json:"to"`               // worker_id or "*" for broadcast
+	Topic         string     `json:"topic,omitempty"`
+	ReplyToID     int64      `json:"reply_to_id,omitempty"`
+	Body          string     `json:"body"`
+	WakeRequested bool       `json:"wake_requested,omitempty"`
+	Woken         bool       `json:"woken,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ConsumedAt    *time.Time `json:"consumed_at,omitempty"`
+	ConsumedBy    string     `json:"consumed_by,omitempty"`
+}
+
+// WorkerEvent records a high-signal lifecycle or diagnostic event reported by a worker.
+type WorkerEvent struct {
+	ID        int64     `json:"id"`
+	WorkerID  string    `json:"worker_id"`
+	Kind      string    `json:"kind"`
+	TaskID    string    `json:"task_id,omitempty"`
+	Message   string    `json:"message"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type RecordWorkerEventRequest struct {
+	Kind    string `json:"kind"`
+	TaskID  string `json:"task_id,omitempty"`
+	Message string `json:"message"`
+}
+
 // TranscriptEntry stores normalized conversation turns for cross-provider history transfer & inspection.
 type TranscriptEntry struct {
 	ID        int64     `json:"id"`
