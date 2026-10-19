@@ -239,6 +239,8 @@ type TaskEvent struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// --- API Request / Response DTOs ---
+
 type RegisterWorkerRequest struct {
 	WorkerID      string   `json:"worker_id"`
 	Hostname      string   `json:"hostname"`
@@ -379,6 +381,8 @@ type HandoffNoteRequest struct {
 	Note   string `json:"note"`
 }
 
+// --- WebSocket Envelope (Hub <-> Worker) ---
+
 type WSMessageType string
 
 const (
@@ -398,6 +402,8 @@ type WSEnvelope struct {
 	Type    WSMessageType   `json:"type"`
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
+
+// --- V2 Coordination, .vibe, Budgets, Workflows & Intervention ---
 
 // FileReservation locks a file or directory path for a task/worker to prevent overlapping edits.
 type FileReservation struct {
@@ -568,4 +574,62 @@ type FileCollision struct {
 	TaskB   string `json:"task_b"`
 	WorkerB string `json:"worker_b,omitempty"`
 	Detail  string `json:"detail"`
+}
+
+// RoutingRecommendRequest asks the Hub to score and recommend the best worker for a task.
+type RoutingRecommendRequest struct {
+	RequiredTags []string `json:"required_tags,omitempty"`
+	Complexity   string   `json:"complexity,omitempty"` // low, medium, high
+	Policy       string   `json:"policy,omitempty"`     // balanced, cheapest, highest_capacity
+}
+
+// RoutingRecommendation is one ranked worker candidate from the intelligent router.
+type RoutingRecommendation struct {
+	WorkerID          string       `json:"worker_id"`
+	Score             float64      `json:"score"`
+	Reason            string       `json:"reason"`
+	Status            WorkerStatus `json:"status"`
+	Model             string       `json:"model,omitempty"`
+	SubscriptionTier  string       `json:"subscription_tier,omitempty"`
+	Tags              []string     `json:"tags"`
+	RemainingSpendUSD float64      `json:"remaining_spend_usd,omitempty"`
+	RemainingTokens   int64        `json:"remaining_tokens,omitempty"`
+}
+
+// InboxItem represents a prioritized item in the human Intervention Inbox.
+type InboxItem struct {
+	TaskID           string    `json:"task_id"`
+	Title            string    `json:"title"`
+	Severity         string    `json:"severity"` // critical, high, medium
+	Category         string    `json:"category"` // needs_input, failed, awaiting_merge, merge_conflict, file_collision, review_limit, ci_limit
+	State            TaskState `json:"state"`
+	Reason           string    `json:"reason"`
+	AssignedWorkerID string    `json:"assigned_worker_id,omitempty"`
+	PRURL            string    `json:"pr_url,omitempty"`
+	SuggestedActions []string  `json:"suggested_actions"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type IntegrateTasksRequest struct {
+	Title        string   `json:"title"`
+	TaskIDs      []string `json:"task_ids"`
+	BaseBranch   string   `json:"base_branch,omitempty"`
+	RequiredTags []string `json:"required_tags,omitempty"`
+	TestCommand  string   `json:"test_command,omitempty"`
+}
+
+type InterveneTaskRequest struct {
+	Action       string   `json:"action"` // "answer", "steer", "reassign", "approve", "retry"
+	Message      string   `json:"message,omitempty"`
+	ReassignTags []string `json:"reassign_tags,omitempty"`
+	Model        string   `json:"model,omitempty"`
+}
+
+type IssueIntakeRequest struct {
+	Number       int      `json:"number"`
+	Title        string   `json:"title"`
+	Body         string   `json:"body"`
+	Labels       []string `json:"labels,omitempty"`
+	Repo         string   `json:"repo,omitempty"`
+	RequiredTags []string `json:"required_tags,omitempty"`
 }
