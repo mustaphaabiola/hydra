@@ -440,6 +440,21 @@ type RecordWorkerEventRequest struct {
 	Message string `json:"message"`
 }
 
+// KnowledgeEntry is a persistent shared `.vibe/knowledge` note or ADR across all machines.
+type KnowledgeEntry struct {
+	Key        string    `json:"key"`
+	Value      string    `json:"value"`
+	Category   string    `json:"category,omitempty"` // decision, architecture, convention, gotcha, fact
+	Status     string    `json:"status,omitempty"`   // PROPOSED, ACCEPTED, SUPERSEDED
+	Tags       []string  `json:"tags,omitempty"`
+	Rationale  string    `json:"rationale,omitempty"`
+	Supersedes string    `json:"supersedes,omitempty"`
+	TaskID     string    `json:"task_id,omitempty"`
+	Repo       string    `json:"repo,omitempty"`
+	Author     string    `json:"author"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
 // TranscriptEntry stores normalized conversation turns for cross-provider history transfer & inspection.
 type TranscriptEntry struct {
 	ID        int64     `json:"id"`
@@ -448,4 +463,59 @@ type TranscriptEntry struct {
 	Role      string    `json:"role"` // "user", "assistant", "system", "steer"
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// WorkflowRule defines an event-driven automation rule.
+type WorkflowRule struct {
+	ID             int64     `json:"id"`
+	Name           string    `json:"name"`
+	EventType      string    `json:"event_type"` // e.g. DEPLOYMENT_FAILED, TASK_FAILED, COOLDOWN_REQUEUE, ISSUE_OPENED, NEEDS_INPUT
+	TargetWorker   string    `json:"target_worker,omitempty"`
+	TargetTags     []string  `json:"target_tags,omitempty"`
+	Action         string    `json:"action"` // "dispatch_task", "send_message", "wake"
+	PromptTemplate string    `json:"prompt_template,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type WorkerConfigUpdateRequest struct {
+	Model            *string  `json:"model,omitempty"`
+	Profile          *string  `json:"profile,omitempty"`
+	SubscriptionTier *string  `json:"subscription_tier,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
+	MaxSpendUSD      *float64 `json:"max_spend_usd,omitempty"`
+	MaxTokens        *int64   `json:"max_tokens,omitempty"`
+}
+
+type ReserveFilesRequest struct {
+	WorkerID   string   `json:"worker_id"`
+	TaskID     string   `json:"task_id"`
+	Paths      []string `json:"paths"`
+	TTLSeconds int      `json:"ttl_seconds,omitempty"`
+}
+
+type SendPeerMessageRequest struct {
+	From      string `json:"from"`
+	Source    string `json:"-"` // set server-side from caller identity; never trusted from client JSON
+	To        string `json:"to"`
+	Topic     string `json:"topic,omitempty"`
+	ReplyToID int64  `json:"reply_to_id,omitempty"`
+	Body      string `json:"body"`
+	Wake      bool   `json:"wake,omitempty"`
+}
+
+type AckPeerMessageRequest struct {
+	Consumer string `json:"consumer"`
+}
+
+type PutKnowledgeRequest struct {
+	Key        string   `json:"key"`
+	Value      string   `json:"value"`
+	Category   string   `json:"category,omitempty"`
+	Status     string   `json:"status,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
+	Rationale  string   `json:"rationale,omitempty"`
+	Supersedes string   `json:"supersedes,omitempty"`
+	TaskID     string   `json:"task_id,omitempty"`
+	Repo       string   `json:"repo,omitempty"`
+	Author     string   `json:"author,omitempty"`
 }
