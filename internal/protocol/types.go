@@ -519,3 +519,53 @@ type PutKnowledgeRequest struct {
 	Repo       string   `json:"repo,omitempty"`
 	Author     string   `json:"author,omitempty"`
 }
+
+// TaskCheckpoint records a durable git checkpoint for reliable failure recovery (Claw-style).
+type TaskCheckpoint struct {
+	ID           int64     `json:"id"`
+	TaskID       string    `json:"task_id"`
+	WorkerID     string    `json:"worker_id"`
+	Provider     string    `json:"provider,omitempty"`
+	Branch       string    `json:"branch,omitempty"`
+	CommitSHA    string    `json:"commit_sha"`
+	Reason       string    `json:"reason"` // cooldown, stall, crash, handoff, submitted, manual
+	Summary      string    `json:"summary,omitempty"`
+	ChangedFiles []string  `json:"changed_files,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// HandoffPacket is a provider-independent conversation & code handoff bundle.
+type HandoffPacket struct {
+	TaskID        string            `json:"task_id"`
+	Title         string            `json:"title"`
+	FromProvider  string            `json:"from_provider,omitempty"`
+	FromWorkerID  string            `json:"from_worker_id,omitempty"`
+	ToTags        []string          `json:"to_tags,omitempty"`
+	ToModel       string            `json:"to_model,omitempty"`
+	Branch        string            `json:"branch,omitempty"`
+	CheckpointSHA string            `json:"checkpoint_sha,omitempty"`
+	ChangedFiles  []string          `json:"changed_files,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	Note          string            `json:"note,omitempty"`
+	Transcript    []TranscriptEntry `json:"transcript"`
+	Checkpoints   []TaskCheckpoint  `json:"checkpoints,omitempty"`
+	CreatedAt     time.Time         `json:"created_at"`
+}
+
+type HandoffTaskRequest struct {
+	TargetTags   []string `json:"target_tags,omitempty"`
+	TargetModel  string   `json:"target_model,omitempty"`
+	Note         string   `json:"note,omitempty"`
+	FromProvider string   `json:"from_provider,omitempty"`
+}
+
+// FileCollision represents a detected overlap between active reservations or modified files across tasks.
+type FileCollision struct {
+	Path    string `json:"path"`
+	Kind    string `json:"kind"` // reservation_overlap, concurrent_edit
+	TaskA   string `json:"task_a"`
+	WorkerA string `json:"worker_a,omitempty"`
+	TaskB   string `json:"task_b"`
+	WorkerB string `json:"worker_b,omitempty"`
+	Detail  string `json:"detail"`
+}
