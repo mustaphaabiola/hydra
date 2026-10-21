@@ -312,3 +312,70 @@ func (c *RESTClient) GetPR(ctx context.Context, repo string, prNumber int) (*PRI
 		HeadSHA:        raw.Head.SHA,
 	}, nil
 }
+
+// GetCIStatus aggregates GitHub Actions check runs for a commit SHA or branch ref (FR-14).
+func (c *RESTClient) GetCIStatus(ctx context.Context, repo, ref string) (*CIResult, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs", owner, name, url.PathEscape(ref))
+	var resp struct {
+		TotalCount int `json:"total_count"`
+		CheckRuns  []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`     // queued, in_progress, completed
+			Conclusion string `json:"conclusion"` // success, failure, neutral, cancelled, timed_out, action_required, skipped
+			Output     struct {
+				Title   string `json:"title"`
+				Summary string `json:"summary"`
+			} `json:"output"`
+		} `json:"check_runs"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.TotalCount == 0 || len(resp.CheckRuns) == 0 {
+		return &CIResult{State: "none", Summary: "no check runs found"}, nil
+	}
+
+	res := &CIResult{TotalChecks: len(resp.CheckRuns)}
+	anyPending := false
+	var failDetails []string
+	for _, cr := range resp.CheckRuns {
+		if cr.Status != "completed" {
+			anyPending = true
+			continue
+		}
+		res.CompletedCount++
+		switch cr.Conclusion {
+		case "success", "neutral", "skipped":
+		default:
+			res.FailedChecks = append(res.FailedChecks, cr.Name)
+			detail := fmt.Sprintf("%s (%s)", cr.Name, cr.Conclusion)
+			if cr.Output.Title != "" {
+				detail += ": " + cr.Output.Title
+			}
+			if cr.Output.Summary != "" {
+				s := cr.Output.Summary
+				if len(s) > 300 {
+					s = s[:300] + "..."
+				}
+				detail += " — " + s
+			}
+			failDetails = append(failDetails, detail)
+		}
+	}
+
+	if len(res.FailedChecks) > 0 {
+		res.State = "failure"
+		res.Summary = "Failing checks: " + strings.Join(failDetails, "; ")
+	} else if anyPending {
+		res.State = "pending"
+		res.Summary = fmt.Sprintf("%d/%d checks completed", res.CompletedCount, res.TotalChecks)
+	} else {
+		res.State = "success"
+		res.Summary = fmt.Sprintf("All %d checks passed", res.TotalChecks)
+	}
+	return res, nil
+}
