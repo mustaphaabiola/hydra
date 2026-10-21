@@ -1,9 +1,21 @@
 package github
 
 import (
+	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -97,4 +109,136 @@ func splitRepo(repo string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid repo %q (expected owner/repo)", repo)
 	}
 	return parts[0], parts[1], nil
+}
+
+// authToken returns either the static PAT or a freshly minted GitHub App installation token (FR-17).
+func (c *RESTClient) authToken(ctx context.Context) (string, error) {
+	if c.cfg.Token != "" {
+		return c.cfg.Token, nil
+	}
+	if c.cfg.AppID == "" || c.cfg.InstallationID == "" || c.cfg.PrivateKeyPEM == "" {
+		return "", errors.New("github auth not configured (set token or app credentials)")
+	}
+
+	c.mu.Lock()
+	if c.cachedToken != "" && time.Now().Before(c.tokenExpiry.Add(-2*time.Minute)) {
+		tok := c.cachedToken
+		c.mu.Unlock()
+		return tok, nil
+	}
+	c.mu.Unlock()
+
+	jwtTok, err := signAppJWT(c.cfg.AppID, c.cfg.PrivateKeyPEM, time.Now().UTC())
+	if err != nil {
+		return "", fmt.Errorf("sign github app jwt: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("%s/app/installations/%s/access_tokens", c.cfg.BaseURL, url.PathEscape(c.cfg.InstallationID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwtTok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("mint installation token: status %d: %s", resp.StatusCode, string(b))
+	}
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+
+	c.mu.Lock()
+	c.cachedToken = out.Token
+	c.tokenExpiry = out.ExpiresAt
+	c.mu.Unlock()
+	return out.Token, nil
+}
+
+func signAppJWT(appID, pemKey string, now time.Time) (string, error) {
+	block, _ := pem.Decode([]byte(pemKey))
+	if block == nil {
+		return "", errors.New("invalid PEM private key")
+	}
+	var rsaKey *rsa.PrivateKey
+	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		rsaKey = k
+	} else if k2, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		var ok bool
+		rsaKey, ok = k2.(*rsa.PrivateKey)
+		if !ok {
+			return "", errors.New("PKCS8 key is not RSA")
+		}
+	} else {
+		return "", errors.New("failed to parse RSA private key")
+	}
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claimsBytes, _ := json.Marshal(map[string]any{
+		"iat": now.Add(-60 * time.Second).Unix(),
+		"exp": now.Add(9 * time.Minute).Unix(),
+		"iss": appID,
+	})
+	claims := base64.RawURLEncoding.EncodeToString(claimsBytes)
+	signingInput := header + "." + claims
+
+	hash := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, hash[:])
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (c *RESTClient) doJSON(ctx context.Context, method, path string, body any, out any) (int, error) {
+	tok, err := c.authToken(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.cfg.BaseURL+path, r)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("github %s %s: status %d: %s", method, path, resp.StatusCode, string(respBytes))
+	}
+	if out != nil && len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
 }
