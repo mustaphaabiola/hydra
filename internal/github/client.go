@@ -242,3 +242,73 @@ func (c *RESTClient) doJSON(ctx context.Context, method, path string, body any, 
 	}
 	return resp.StatusCode, nil
 }
+
+// CreateOrUpdatePR opens a new PR or updates an existing open PR for the branch (FR-13).
+func (c *RESTClient) CreateOrUpdatePR(ctx context.Context, repo, head, base, title, body string) (*PRInfo, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check for existing open PR on this head branch.
+	listPath := fmt.Sprintf("/repos/%s/%s/pulls?state=open&head=%s", owner, name, url.QueryEscape(owner+":"+head))
+	var existing []struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		State   string `json:"state"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, listPath, nil, &existing); err == nil && len(existing) > 0 {
+		prNum := existing[0].Number
+		patchPath := fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, prNum)
+		var updated PRInfo
+		if _, err := c.doJSON(ctx, http.MethodPatch, patchPath, map[string]any{
+			"title": title,
+			"body":  body,
+		}, &updated); err != nil {
+			return nil, err
+		}
+		return &updated, nil
+	}
+
+	createPath := fmt.Sprintf("/repos/%s/%s/pulls", owner, name)
+	var created PRInfo
+	if _, err := c.doJSON(ctx, http.MethodPost, createPath, map[string]any{
+		"title": title,
+		"head":  head,
+		"base":  base,
+		"body":  body,
+	}, &created); err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+// GetPR returns PR metadata including mergeability for stale-base/conflict detection (FR-15).
+func (c *RESTClient) GetPR(ctx context.Context, repo string, prNumber int) (*PRInfo, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, prNumber)
+	var raw struct {
+		Number         int    `json:"number"`
+		HTMLURL        string `json:"html_url"`
+		State          string `json:"state"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, err
+	}
+	return &PRInfo{
+		Number:         raw.Number,
+		HTMLURL:        raw.HTMLURL,
+		State:          raw.State,
+		Mergeable:      raw.Mergeable,
+		MergeableState: raw.MergeableState,
+		HeadSHA:        raw.Head.SHA,
+	}, nil
+}
