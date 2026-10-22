@@ -410,3 +410,43 @@ func (c *RESTClient) MergePRWithSHA(ctx context.Context, repo string, prNumber i
 	_, err = c.doJSON(ctx, http.MethodPut, path, payload, &out)
 	return out.SHA, err
 }
+
+// GetDeploymentStatus inspects the latest GitHub Deployment and its statuses for ref/SHA.
+func (c *RESTClient) GetDeploymentStatus(ctx context.Context, repo, ref string) (*DeploymentResult, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return &DeploymentResult{State: "none"}, nil
+	}
+	depPath := fmt.Sprintf("/repos/%s/%s/deployments?sha=%s&per_page=1", owner, name, url.QueryEscape(ref))
+	var deps []struct {
+		ID          int64  `json:"id"`
+		Environment string `json:"environment"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, depPath, nil, &deps); err != nil {
+		return nil, err
+	}
+	if len(deps) == 0 {
+		return &DeploymentResult{State: "none"}, nil
+	}
+	stPath := fmt.Sprintf("/repos/%s/%s/deployments/%d/statuses?per_page=1", owner, name, deps[0].ID)
+	var statuses []struct {
+		State       string `json:"state"`
+		Description string `json:"description"`
+		TargetURL   string `json:"target_url"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, stPath, nil, &statuses); err != nil {
+		return nil, err
+	}
+	if len(statuses) == 0 {
+		return &DeploymentResult{State: "pending", Environment: deps[0].Environment}, nil
+	}
+	return &DeploymentResult{
+		State:       strings.ToLower(statuses[0].State),
+		Environment: deps[0].Environment,
+		Description: statuses[0].Description,
+		TargetURL:   statuses[0].TargetURL,
+	}, nil
+}
