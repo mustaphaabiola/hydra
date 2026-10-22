@@ -379,3 +379,34 @@ func (c *RESTClient) GetCIStatus(ctx context.Context, repo, ref string) (*CIResu
 	}
 	return res, nil
 }
+
+// MergePR merges an approved Pull Request (FR-03, FR-14).
+func (c *RESTClient) MergePR(ctx context.Context, repo string, prNumber int, method string) error {
+	_, err := c.MergePRWithSHA(ctx, repo, prNumber, method, "")
+	return err
+}
+
+// MergePRWithSHA merges a PR while enforcing GitHub's exact head SHA guard when expectedHeadSHA is set.
+func (c *RESTClient) MergePRWithSHA(ctx context.Context, repo string, prNumber int, method, expectedHeadSHA string) (string, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return "", err
+	}
+	if method == "" {
+		method = "squash"
+	}
+	payload := map[string]any{
+		"merge_method": method,
+	}
+	if expectedHeadSHA != "" {
+		payload["sha"] = expectedHeadSHA
+	}
+	var out struct {
+		SHA     string `json:"sha"`
+		Merged  bool   `json:"merged"`
+		Message string `json:"message"`
+	}
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/merge", owner, name, prNumber)
+	_, err = c.doJSON(ctx, http.MethodPut, path, payload, &out)
+	return out.SHA, err
+}
