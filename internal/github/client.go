@@ -461,3 +461,81 @@ func (c *RESTClient) PostPRComment(ctx context.Context, repo string, prNumber in
 	_, err = c.doJSON(ctx, http.MethodPost, path, map[string]any{"body": body}, nil)
 	return err
 }
+
+// WriteAgentState stores durable cross-agent memory on the orphan branch `refs/heads/agent-state` (FR-16, NFR-05).
+func (c *RESTClient) WriteAgentState(ctx context.Context, repo, filePath, content, commitMessage string) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	const stateBranch = "agent-state"
+
+	// Ensure orphan branch exists; if not, create an orphan commit via Git Data API.
+	refPath := fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, name, stateBranch)
+	var refResp struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	status, err := c.doJSON(ctx, http.MethodGet, refPath, nil, &refResp)
+	if err != nil && status == http.StatusNotFound {
+		// Create blob -> tree -> orphan commit -> ref.
+		var blob struct {
+			SHA string `json:"sha"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/git/blobs", owner, name), map[string]any{
+			"content":  content,
+			"encoding": "utf-8",
+		}, &blob); err != nil {
+			return err
+		}
+		var tree struct {
+			SHA string `json:"sha"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/git/trees", owner, name), map[string]any{
+			"tree": []map[string]any{{
+				"path": filePath,
+				"mode": "100644",
+				"type": "blob",
+				"sha":  blob.SHA,
+			}},
+		}, &tree); err != nil {
+			return err
+		}
+		var commit struct {
+			SHA string `json:"sha"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/git/commits", owner, name), map[string]any{
+			"message": commitMessage,
+			"tree":    tree.SHA,
+			"parents": []string{},
+		}, &commit); err != nil {
+			return err
+		}
+		_, err = c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/git/refs", owner, name), map[string]any{
+			"ref": "refs/heads/" + stateBranch,
+			"sha": commit.SHA,
+		}, nil)
+		return err
+	} else if err != nil {
+		return err
+	}
+
+	// Branch exists: use Contents API to create or update filePath on agent-state.
+	contentsPath := fmt.Sprintf("/repos/%s/%s/contents/%s", owner, name, strings.TrimLeft(filePath, "/"))
+	var existing struct {
+		SHA string `json:"sha"`
+	}
+	_, _ = c.doJSON(ctx, http.MethodGet, contentsPath+"?ref="+stateBranch, nil, &existing)
+
+	payload := map[string]any{
+		"message": commitMessage,
+		"content": base64.StdEncoding.EncodeToString([]byte(content)),
+		"branch":  stateBranch,
+	}
+	if existing.SHA != "" {
+		payload["sha"] = existing.SHA
+	}
+	_, err = c.doJSON(ctx, http.MethodPut, contentsPath, payload, nil)
+	return err
+}
