@@ -450,3 +450,14 @@ func (c *RESTClient) GetDeploymentStatus(ctx context.Context, repo, ref string) 
 		TargetURL:   statuses[0].TargetURL,
 	}, nil
 }
+
+// PostPRComment posts a structured handoff or review comment on a PR (FR-16).
+func (c *RESTClient) PostPRComment(ctx context.Context, repo string, prNumber int, body string) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, name, prNumber)
+	_, err = c.doJSON(ctx, http.MethodPost, path, map[string]any{"body": body}, nil)
+	return err
+}
