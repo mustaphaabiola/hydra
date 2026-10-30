@@ -415,6 +415,68 @@ func scanWorker(row scannable) (*protocol.Worker, error) {
 	return &w, nil
 }
 
+// Heartbeat updates worker liveness and renews the lease on its active task (FR-06).
+func (s *Store) Heartbeat(ctx context.Context, workerID, taskID string, leaseDuration time.Duration) (*time.Time, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	var currentStatus string
+	var cooldownUntil sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT status, cooldown_until FROM workers WHERE worker_id = ?`, workerID).Scan(&currentStatus, &cooldownUntil)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		return nil, false, err
+	}
+
+	newStatus := currentStatus
+	if currentStatus == string(protocol.WorkerStatusOffline) {
+		newStatus = string(protocol.WorkerStatusOnline)
+	}
+	if currentStatus == string(protocol.WorkerStatusCooldown) {
+		if cu := parseTimePtr(cooldownUntil); cu != nil && !cu.After(now) {
+			newStatus = string(protocol.WorkerStatusOnline)
+			cooldownUntil = sql.NullString{}
+		}
+	}
+
+	_, err = tx.ExecContext(ctx, `UPDATE workers SET last_heartbeat = ?, status = ?, cooldown_until = ? WHERE worker_id = ?`,
+		formatTime(now), newStatus, cooldownUntil, workerID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var leaseExp *time.Time
+	cancelTask := false
+	if taskID != "" {
+		var assignedWorker, state string
+		err = tx.QueryRowContext(ctx, `SELECT assigned_worker_id, state FROM tasks WHERE task_id = ?`, taskID).Scan(&assignedWorker, &state)
+		if err == nil {
+			if state == string(protocol.TaskStateCancelled) || assignedWorker != workerID {
+				cancelTask = true
+			} else {
+				exp := now.Add(leaseDuration)
+				leaseExp = &exp
+				_, err = tx.ExecContext(ctx, `UPDATE tasks SET lease_expires_at = ?, updated_at = ? WHERE task_id = ? AND assigned_worker_id = ?`,
+					formatTime(exp), formatTime(now), taskID, workerID)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return leaseExp, cancelTask, nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
