@@ -1,0 +1,357 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	_ "modernc.org/sqlite"
+	"strings"
+	"time"
+)
+
+var (
+	ErrNotFound          = errors.New("not found")
+	ErrInvalidTransition = errors.New("invalid task state transition")
+	ErrWorkerUnavailable = errors.New("worker unavailable or in cooldown")
+	ErrCyclicDependency  = errors.New("cyclic task dependency detected")
+	ErrUnknownDependency = errors.New("unknown dependency task id")
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens (or creates) a SQLite database at path (use ":memory:" for tests).
+func Open(path string) (*Store, error) {
+	dsn := path
+	if path != ":memory:" && !strings.Contains(path, "?") {
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single writer connection prevents SQLITE_BUSY under concurrent goroutines.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	schema := `
+CREATE TABLE IF NOT EXISTS workers (
+	worker_id TEXT PRIMARY KEY,
+	hostname TEXT NOT NULL,
+	supported_clis TEXT NOT NULL,
+	tags TEXT NOT NULL,
+	status TEXT NOT NULL,
+	current_task_id TEXT NOT NULL DEFAULT '',
+	cooldown_until TEXT,
+	last_heartbeat TEXT NOT NULL,
+	registered_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+	task_id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	prompt TEXT NOT NULL,
+	required_tags TEXT NOT NULL,
+	base_branch TEXT NOT NULL,
+	repo TEXT NOT NULL DEFAULT '',
+	repo_url TEXT NOT NULL DEFAULT '',
+	pipeline TEXT NOT NULL,
+	depends_on TEXT NOT NULL DEFAULT '[]',
+	current_stage INTEGER NOT NULL DEFAULT 0,
+	state TEXT NOT NULL,
+	assigned_worker_id TEXT NOT NULL DEFAULT '',
+	lease_expires_at TEXT,
+	branch TEXT NOT NULL DEFAULT '',
+	last_commit_sha TEXT NOT NULL DEFAULT '',
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	pr_url TEXT NOT NULL DEFAULT '',
+	ci_status TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	needs_rebase INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS steer_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	target_worker_id TEXT NOT NULL DEFAULT '',
+	sender TEXT NOT NULL,
+	message TEXT NOT NULL,
+	delivered_at TEXT,
+	acked_at TEXT,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kv_config (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_reservations (
+	path TEXT PRIMARY KEY,
+	worker_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS peer_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	from_agent TEXT NOT NULL,
+	to_agent TEXT NOT NULL,
+	topic TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	consumed_at TEXT,
+	consumed_by TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS shared_knowledge (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	author TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_transcripts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	provider TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL,
+	content TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_rules (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	target_worker TEXT NOT NULL DEFAULT '',
+	target_tags TEXT NOT NULL DEFAULT '[]',
+	action TEXT NOT NULL,
+	prompt_template TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_checkpoints (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	worker_id TEXT NOT NULL,
+	provider TEXT NOT NULL DEFAULT '',
+	branch TEXT NOT NULL DEFAULT '',
+	commit_sha TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	changed_files TEXT NOT NULL DEFAULT '[]',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	worker_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	task_id TEXT NOT NULL DEFAULT '',
+	message TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
+CREATE INDEX IF NOT EXISTS idx_tasks_worker ON tasks(assigned_worker_id);
+CREATE INDEX IF NOT EXISTS idx_steers_task_ack ON steer_messages(task_id, acked_at);
+CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id);
+CREATE INDEX IF NOT EXISTS idx_peer_msg_to ON peer_messages(to_agent, consumed_at);
+CREATE INDEX IF NOT EXISTS idx_transcript_task ON task_transcripts(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON task_checkpoints(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_worker_events_worker ON worker_events(worker_id, id);
+`
+	_, err := s.db.Exec(schema)
+	if err != nil {
+		return err
+	}
+	// Idempotent migrations for pre-DAG / pre-dynamic-repo / V2 / V3 databases.
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN fallback_tags TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN fallback_index INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 2`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN max_spend_usd REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN spent_usd REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN integration_of TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN source_issue INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN implemented_by_worker_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN reviewed_by_worker_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN reviewed_commit_sha TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN review_status TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN review_rounds INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN max_review_rounds INTEGER NOT NULL DEFAULT 3`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN ci_fix_attempts INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN max_ci_fix_attempts INTEGER NOT NULL DEFAULT 3`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN last_checkpoint_sha TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN merge_commit_sha TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN target_files TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN changed_files TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN verify_command TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN deployment_status TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN model TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN profile TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN subscription_tier TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN max_spend_usd REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN spent_usd REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN cooldown_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN tasks_completed INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN tasks_failed INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE workers ADD COLUMN version TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE peer_messages ADD COLUMN reply_to_id INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE peer_messages ADD COLUMN source TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE peer_messages ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE peer_messages ADD COLUMN woken INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN category TEXT NOT NULL DEFAULT 'fact'`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN status TEXT NOT NULL DEFAULT 'ACCEPTED'`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN rationale TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN supersedes TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN repo TEXT NOT NULL DEFAULT ''`)
+	return nil
+}
+
+var mythicTaskNames = []string{
+	"pantheon", "apollo", "athena", "orion", "atlas", "hermes", "hyperion", "olympus",
+	"valkyrie", "kronos", "helios", "iris", "aegis", "odyssey", "argonaut", "phoenix",
+	"cerberus", "chimera", "pegasus", "icarus", "prometheus", "artemis", "poseidon", "zeus",
+	"hera", "demeter", "ares", "hephaestus", "dionysus", "persephone", "hades", "nike",
+	"nemesis", "chronos", "gaia", "rhea", "themis", "selene", "eos", "zephyr",
+	"boreas", "triton", "siren", "titan", "oracle", "acropolis", "delphi", "sparta",
+	"troy", "ithaca", "elysium", "styx", "lethe", "tartarus", "midas", "orpheus",
+	"theseus", "perseus", "achilles", "hector", "ulysses", "daedalus", "minerva", "vulcan",
+}
+
+func (s *Store) newTaskID(ctx context.Context, reserved map[string]bool) string {
+	var r [2]byte
+	_, _ = rand.Read(r[:])
+	start := (int(r[0])<<8 | int(r[1])) % len(mythicTaskNames)
+
+	for i := 0; i < len(mythicTaskNames); i++ {
+		cand := mythicTaskNames[(start+i)%len(mythicTaskNames)]
+		if reserved != nil && reserved[cand] {
+			continue
+		}
+		var exists int
+		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE task_id = ?`, cand).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			if reserved != nil {
+				reserved[cand] = true
+			}
+			return cand
+		}
+	}
+
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	base := mythicTaskNames[start]
+	id := base + "-" + hex.EncodeToString(b[:])
+	if reserved != nil {
+		reserved[id] = true
+	}
+	return id
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func formatTimePtr(t *time.Time) sql.NullString {
+	if t == nil {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: formatTime(*t), Valid: true}
+}
+
+func parseTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, _ = time.Parse(time.RFC3339, s)
+	}
+	return t.UTC()
+}
+
+func parseTimePtr(ns sql.NullString) *time.Time {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	t := parseTime(ns.String)
+	return &t
+}
+
+func mustJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, ?, ?, ?, ?)`, taskID, eventType, actor, payload, formatTime(time.Now().UTC()))
+	return err
+}
+
+func (s *Store) ListTaskEvents(ctx context.Context, taskID string) ([]protocol.TaskEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, task_id, event_type, actor, payload, created_at
+FROM task_events WHERE task_id = ? ORDER BY id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.TaskEvent{}
+	for rows.Next() {
+		var e protocol.TaskEvent
+		var ts string
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.EventType, &e.Actor, &e.Payload, &ts); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = parseTime(ts)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
