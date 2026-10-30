@@ -327,6 +327,94 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
+func (s *Store) RegisterWorker(ctx context.Context, req protocol.RegisterWorkerRequest) (*protocol.Worker, error) {
+	if req.WorkerID == "" {
+		return nil, errors.New("worker_id is required")
+	}
+	now := time.Now().UTC()
+	clis := req.SupportedCLIs
+	if clis == nil {
+		clis = []string{}
+	}
+	tags := req.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO workers (worker_id, hostname, supported_clis, tags, version, status, current_task_id, cooldown_until, last_heartbeat, registered_at)
+VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
+ON CONFLICT(worker_id) DO UPDATE SET
+	hostname = excluded.hostname,
+	supported_clis = excluded.supported_clis,
+	tags = excluded.tags,
+	version = CASE WHEN excluded.version != '' THEN excluded.version ELSE workers.version END,
+	status = CASE
+		WHEN workers.status = 'PAUSED' THEN 'PAUSED'
+		WHEN workers.status = 'COOLDOWN' AND workers.cooldown_until > excluded.last_heartbeat THEN 'COOLDOWN'
+		ELSE 'ONLINE'
+	END,
+	last_heartbeat = excluded.last_heartbeat
+`, req.WorkerID, req.Hostname, mustJSON(clis), mustJSON(tags), req.Version, string(protocol.WorkerStatusOnline), formatTime(now), formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	return s.GetWorker(ctx, req.WorkerID)
+}
+
+const workerSelectCols = `worker_id, hostname, supported_clis, tags, model, profile, version, subscription_tier, max_spend_usd, spent_usd, max_tokens, input_tokens, output_tokens, cooldown_count, tasks_completed, tasks_failed, status, current_task_id, cooldown_until, last_heartbeat, registered_at`
+
+func (s *Store) GetWorker(ctx context.Context, workerID string) (*protocol.Worker, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+workerSelectCols+` FROM workers WHERE worker_id = ?`, workerID)
+	return scanWorker(row)
+}
+
+func (s *Store) ListWorkers(ctx context.Context) ([]protocol.Worker, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+workerSelectCols+` FROM workers ORDER BY worker_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.Worker{}
+	for rows.Next() {
+		w, err := scanWorker(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *w)
+	}
+	return out, rows.Err()
+}
+
+type scannable interface {
+	Scan(dest ...any) error
+}
+
+func scanWorker(row scannable) (*protocol.Worker, error) {
+	var (
+		w             protocol.Worker
+		clisJSON      string
+		tagsJSON      string
+		status        string
+		cooldownUntil sql.NullString
+		lastHB        string
+		regAt         string
+	)
+	if err := row.Scan(&w.ID, &w.Hostname, &clisJSON, &tagsJSON, &w.Model, &w.Profile, &w.Version, &w.SubscriptionTier, &w.MaxSpendUSD, &w.SpentUSD, &w.MaxTokens, &w.InputTokens, &w.OutputTokens, &w.CooldownCount, &w.TasksCompleted, &w.TasksFailed, &status, &w.CurrentTaskID, &cooldownUntil, &lastHB, &regAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(clisJSON), &w.SupportedCLIs)
+	_ = json.Unmarshal([]byte(tagsJSON), &w.Tags)
+	w.Status = protocol.WorkerStatus(status)
+	w.CooldownUntil = parseTimePtr(cooldownUntil)
+	w.LastHeartbeat = parseTime(lastHB)
+	w.RegisteredAt = parseTime(regAt)
+	return &w, nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
