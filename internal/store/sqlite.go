@@ -477,6 +477,43 @@ func (s *Store) Heartbeat(ctx context.Context, workerID, taskID string, leaseDur
 	return leaseExp, cancelTask, nil
 }
 
+// SetWorkerPaused pauses or resumes a worker so it stops or resumes claiming tasks without restarting.
+func (s *Store) SetWorkerPaused(ctx context.Context, workerID string, paused bool) (*protocol.Worker, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var status, currentTaskID string
+	err = tx.QueryRowContext(ctx, `SELECT status, current_task_id FROM workers WHERE worker_id = ?`, workerID).Scan(&status, &currentTaskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	newStatus := status
+	if paused {
+		newStatus = string(protocol.WorkerStatusPaused)
+	} else if status == string(protocol.WorkerStatusPaused) {
+		if currentTaskID != "" {
+			newStatus = string(protocol.WorkerStatusBusy)
+		} else {
+			newStatus = string(protocol.WorkerStatusOnline)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE workers SET status = ? WHERE worker_id = ?`, newStatus, workerID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetWorker(ctx, workerID)
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
