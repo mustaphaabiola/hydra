@@ -651,6 +651,146 @@ VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 
 	return s.GetTask(ctx, id)
 }
 
+// CreateDAG atomically validates (existence + Kahn's cycle check) and inserts a multi-task DAG.
+func (s *Store) CreateDAG(ctx context.Context, req protocol.DispatchDAGRequest) (*protocol.DispatchDAGResponse, error) {
+	if len(req.Tasks) == 0 {
+		return nil, errors.New("dag must contain at least one task")
+	}
+
+	refToID := make(map[string]string, len(req.Tasks))
+	reserved := make(map[string]bool, len(req.Tasks))
+	for i, sp := range req.Tasks {
+		ref := strings.TrimSpace(sp.Ref)
+		if ref == "" {
+			ref = fmt.Sprintf("node-%d", i+1)
+			req.Tasks[i].Ref = ref
+		}
+		if _, dup := refToID[ref]; dup {
+			return nil, fmt.Errorf("duplicate dag ref %q", ref)
+		}
+		if strings.TrimSpace(sp.Title) == "" || strings.TrimSpace(sp.Prompt) == "" {
+			return nil, fmt.Errorf("dag task %q requires title and prompt", ref)
+		}
+		refToID[ref] = s.newTaskID(ctx, reserved)
+	}
+
+	// Validate dependencies & run Kahn's topological sort to reject cycles.
+	inDegree := make(map[string]int, len(req.Tasks))
+	adj := make(map[string][]string, len(req.Tasks))
+	for _, sp := range req.Tasks {
+		inDegree[sp.Ref] = 0
+	}
+	for _, sp := range req.Tasks {
+		for _, dep := range sp.DependsOn {
+			if dep == sp.Ref {
+				return nil, fmt.Errorf("%w: %s depends on itself", ErrCyclicDependency, sp.Ref)
+			}
+			if _, isLocal := refToID[dep]; isLocal {
+				adj[dep] = append(adj[dep], sp.Ref)
+				inDegree[sp.Ref]++
+			} else {
+				if _, err := s.GetTask(ctx, dep); err != nil {
+					return nil, fmt.Errorf("%w: %s", ErrUnknownDependency, dep)
+				}
+			}
+		}
+	}
+
+	queue := make([]string, 0, len(req.Tasks))
+	for ref, deg := range inDegree {
+		if deg == 0 {
+			queue = append(queue, ref)
+		}
+	}
+	visited := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		for _, nxt := range adj[cur] {
+			inDegree[nxt]--
+			if inDegree[nxt] == 0 {
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	if visited != len(req.Tasks) {
+		return nil, ErrCyclicDependency
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	createdIDs := make([]string, 0, len(req.Tasks))
+	for _, sp := range req.Tasks {
+		id := refToID[sp.Ref]
+		baseBranch := sp.BaseBranch
+		if baseBranch == "" {
+			baseBranch = req.BaseBranch
+		}
+		if baseBranch == "" {
+			baseBranch = "main"
+		}
+		repo := sp.Repo
+		if repo == "" {
+			repo = req.Repo
+		}
+		repoURL := sp.RepoURL
+		if repoURL == "" {
+			repoURL = req.RepoURL
+		}
+		tags := sp.RequiredTags
+		if tags == nil {
+			tags = []string{}
+		}
+		pipeline := sp.Pipeline
+		if len(pipeline) == 0 {
+			pipeline = []protocol.PipelineStage{{Kind: protocol.StageImplement, RequiredTags: tags}}
+		}
+		resolvedDeps := make([]string, 0, len(sp.DependsOn))
+		for _, dep := range sp.DependsOn {
+			if mapped, ok := refToID[dep]; ok {
+				resolvedDeps = append(resolvedDeps, mapped)
+			} else {
+				resolvedDeps = append(resolvedDeps, dep)
+			}
+		}
+
+		targetFiles := sp.TargetFiles
+		if targetFiles == nil {
+			targetFiles = []string{}
+		}
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO tasks (task_id, title, prompt, required_tags, base_branch, repo, repo_url, pipeline, depends_on, target_files, verify_command, current_stage, state, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+			id, sp.Title, sp.Prompt, mustJSON(tags), baseBranch, repo, repoURL, mustJSON(pipeline), mustJSON(resolvedDeps), mustJSON(targetFiles), strings.TrimSpace(sp.VerifyCommand),
+			string(protocol.TaskStateQueued), formatTime(now), formatTime(now))
+		if err != nil {
+			return nil, err
+		}
+		_, _ = tx.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, 'TASK_DISPATCHED', 'commander', ?, ?)`, id, mustJSON(sp), formatTime(now))
+		createdIDs = append(createdIDs, id)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	tasks := make([]protocol.Task, 0, len(createdIDs))
+	for _, id := range createdIDs {
+		if t, err := s.GetTask(ctx, id); err == nil {
+			tasks = append(tasks, *t)
+		}
+	}
+	return &protocol.DispatchDAGResponse{Tasks: tasks, RefMap: refToID}, nil
+}
+
 const taskSelectCols = `task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, input_tokens, output_tokens, base_branch, repo, repo_url, pipeline, depends_on, integration_of, source_issue, current_stage, state,
        assigned_worker_id, implemented_by_worker_id, reviewed_by_worker_id, reviewed_commit_sha, review_status, review_rounds, max_review_rounds, ci_fix_attempts, max_ci_fix_attempts, lease_expires_at, branch, last_commit_sha, last_checkpoint_sha, merge_commit_sha, target_files, changed_files, verify_command, pr_number, pr_url,
        ci_status, deployment_status, summary, last_error, session_id, needs_rebase, created_at, updated_at`
@@ -750,4 +890,17 @@ FROM task_events WHERE task_id = ? ORDER BY id ASC`, taskID)
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func depsSatisfiedTx(ctx context.Context, tx *sql.Tx, deps []string) bool {
+	for _, depID := range deps {
+		var st string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE task_id = ?`, depID).Scan(&st); err != nil {
+			return false
+		}
+		if protocol.TaskState(st) != protocol.TaskStateMerged {
+			return false
+		}
+	}
+	return true
 }
