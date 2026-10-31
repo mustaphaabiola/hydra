@@ -477,6 +477,74 @@ func (s *Store) Heartbeat(ctx context.Context, workerID, taskID string, leaseDur
 	return leaseExp, cancelTask, nil
 }
 
+// SetWorkerCooldown puts a worker into COOLDOWN and re-queues its active task (FR-07).
+func (s *Store) SetWorkerCooldown(ctx context.Context, workerID string, until time.Time, reason string) (*protocol.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	if until.IsZero() {
+		until = now.Add(5 * time.Minute)
+	}
+
+	var currentTaskID string
+	err = tx.QueryRowContext(ctx, `SELECT current_task_id FROM workers WHERE worker_id = ?`, workerID).Scan(&currentTaskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE workers SET status = ?, cooldown_until = ?, current_task_id = '', cooldown_count = cooldown_count + 1, last_heartbeat = ?
+WHERE worker_id = ?`, string(protocol.WorkerStatusCooldown), formatTime(until), formatTime(now), workerID)
+	if err != nil {
+		return nil, err
+	}
+
+	var requeuedID string
+	if currentTaskID != "" {
+		res, err := tx.ExecContext(ctx, `
+UPDATE tasks
+SET state = ?, assigned_worker_id = '', lease_expires_at = NULL, session_id = '', last_error = ?, updated_at = ?
+WHERE task_id = ? AND assigned_worker_id = ? AND state NOT IN ('MERGED', 'FAILED', 'CANCELLED')`,
+			string(protocol.TaskStateQueued), "worker "+workerID+" entered cooldown: "+reason, formatTime(now), currentTaskID, workerID)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			requeuedID = currentTaskID
+			_, _ = tx.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, 'COOLDOWN_REQUEUE', ?, ?, ?)`,
+				currentTaskID, workerID, mustJSON(map[string]any{"reason": reason, "cooldown_until": until}), formatTime(now))
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if requeuedID == "" {
+		return nil, nil
+	}
+	return s.GetTask(ctx, requeuedID)
+}
+
+// RecoverCooledDownWorkers moves workers whose cooldown has elapsed back to ONLINE.
+func (s *Store) RecoverCooledDownWorkers(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE workers SET status = 'ONLINE', cooldown_until = NULL
+WHERE status = 'COOLDOWN' AND cooldown_until IS NOT NULL AND cooldown_until <= ?`, formatTime(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // SetWorkerPaused pauses or resumes a worker so it stops or resumes claiming tasks without restarting.
 func (s *Store) SetWorkerPaused(ctx context.Context, workerID string, paused bool) (*protocol.Worker, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
