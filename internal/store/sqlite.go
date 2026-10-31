@@ -514,6 +514,147 @@ func (s *Store) SetWorkerPaused(ctx context.Context, workerID string, paused boo
 	return s.GetWorker(ctx, workerID)
 }
 
+func (s *Store) CreateTask(ctx context.Context, req protocol.DispatchTaskRequest) (*protocol.Task, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, errors.New("title is required")
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, errors.New("prompt is required")
+	}
+	baseBranch := req.BaseBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	tags := req.RequiredTags
+	if tags == nil {
+		tags = []string{}
+	}
+	pipeline := req.Pipeline
+	if len(pipeline) == 0 {
+		pipeline = []protocol.PipelineStage{
+			{Kind: protocol.StageImplement, RequiredTags: tags},
+		}
+	}
+	deps := req.DependsOn
+	if deps == nil {
+		deps = []string{}
+	}
+	for _, depID := range deps {
+		if _, err := s.GetTask(ctx, depID); err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownDependency, depID)
+		}
+	}
+	fallbackTags := req.FallbackTags
+	if fallbackTags == nil {
+		fallbackTags = [][]string{}
+	}
+	integrationOf := req.IntegrationOf
+	if integrationOf == nil {
+		integrationOf = []string{}
+	}
+	targetFiles := req.TargetFiles
+	if targetFiles == nil {
+		targetFiles = []string{}
+	}
+	maxRetries := req.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = 2
+	}
+	maxReviewRounds := req.MaxReviewRounds
+	if maxReviewRounds <= 0 {
+		maxReviewRounds = 3
+	}
+	maxCIFixAttempts := req.MaxCIFixAttempts
+	if maxCIFixAttempts <= 0 {
+		maxCIFixAttempts = 3
+	}
+	now := time.Now().UTC()
+	id := s.newTaskID(ctx, nil)
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO tasks (task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, base_branch, repo, repo_url, pipeline, depends_on, integration_of, target_files, verify_command, source_issue, max_review_rounds, max_ci_fix_attempts, current_stage, state, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		id, req.Title, req.Prompt, mustJSON(tags), mustJSON(fallbackTags), req.Model, req.Priority, maxRetries, req.MaxSpendUSD, baseBranch, req.Repo, req.RepoURL, mustJSON(pipeline), mustJSON(deps), mustJSON(integrationOf), mustJSON(targetFiles), strings.TrimSpace(req.VerifyCommand), req.SourceIssue, maxReviewRounds, maxCIFixAttempts,
+		string(protocol.TaskStateQueued), formatTime(now), formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	_ = s.AppendEvent(ctx, id, "TASK_DISPATCHED", "commander", mustJSON(req))
+	return s.GetTask(ctx, id)
+}
+
+const taskSelectCols = `task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, input_tokens, output_tokens, base_branch, repo, repo_url, pipeline, depends_on, integration_of, source_issue, current_stage, state,
+       assigned_worker_id, implemented_by_worker_id, reviewed_by_worker_id, reviewed_commit_sha, review_status, review_rounds, max_review_rounds, ci_fix_attempts, max_ci_fix_attempts, lease_expires_at, branch, last_commit_sha, last_checkpoint_sha, merge_commit_sha, target_files, changed_files, verify_command, pr_number, pr_url,
+       ci_status, deployment_status, summary, last_error, session_id, needs_rebase, created_at, updated_at`
+
+func (s *Store) GetTask(ctx context.Context, taskID string) (*protocol.Task, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE task_id = ?`, taskID)
+	return scanTask(row)
+}
+
+func (s *Store) ListTasks(ctx context.Context) ([]protocol.Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.Task{}
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func scanTask(row scannable) (*protocol.Task, error) {
+	var (
+		t                 protocol.Task
+		tagsJSON          string
+		fallbackTagsJSON  string
+		pipelineJSON      string
+		depsJSON          string
+		integrationOfJSON string
+		targetFilesJSON   string
+		changedFilesJSON  string
+		state             string
+		leaseExp          sql.NullString
+		needsRebase       int
+		createdAt         string
+		updatedAt         string
+	)
+	if err := row.Scan(
+		&t.ID, &t.Title, &t.Prompt, &tagsJSON, &fallbackTagsJSON, &t.FallbackIndex, &t.Model,
+		&t.Priority, &t.MaxRetries, &t.RetryCount, &t.MaxSpendUSD, &t.SpentUSD, &t.InputTokens, &t.OutputTokens,
+		&t.BaseBranch, &t.Repo, &t.RepoURL, &pipelineJSON, &depsJSON, &integrationOfJSON, &t.SourceIssue,
+		&t.CurrentStage, &state, &t.AssignedWorkerID, &t.ImplementedByWorkerID, &t.ReviewedByWorkerID,
+		&t.ReviewedCommitSHA, &t.ReviewStatus, &t.ReviewRounds, &t.MaxReviewRounds, &t.CIFixAttempts, &t.MaxCIFixAttempts,
+		&leaseExp, &t.Branch, &t.LastCommitSHA, &t.LastCheckpointSHA, &t.MergeCommitSHA, &targetFilesJSON, &changedFilesJSON, &t.VerifyCommand,
+		&t.PRNumber, &t.PRURL, &t.CIStatus, &t.DeploymentStatus, &t.Summary, &t.LastError, &t.SessionID, &needsRebase, &createdAt, &updatedAt,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(tagsJSON), &t.RequiredTags)
+	_ = json.Unmarshal([]byte(fallbackTagsJSON), &t.FallbackTags)
+	_ = json.Unmarshal([]byte(pipelineJSON), &t.Pipeline)
+	_ = json.Unmarshal([]byte(depsJSON), &t.DependsOn)
+	_ = json.Unmarshal([]byte(integrationOfJSON), &t.IntegrationOf)
+	_ = json.Unmarshal([]byte(targetFilesJSON), &t.TargetFiles)
+	_ = json.Unmarshal([]byte(changedFilesJSON), &t.ChangedFiles)
+	t.State = protocol.TaskState(state)
+	t.LeaseExpiresAt = parseTimePtr(leaseExp)
+	t.NeedsRebase = needsRebase != 0
+	t.CreatedAt = parseTime(createdAt)
+	t.UpdatedAt = parseTime(updatedAt)
+	return &t, nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
