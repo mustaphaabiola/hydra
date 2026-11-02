@@ -1175,6 +1175,86 @@ func (s *Store) UpdateTaskFields(ctx context.Context, taskID string, upd TaskUpd
 	return s.GetTask(ctx, taskID)
 }
 
+// ExpireLeases marks workers with expired leases OFFLINE and returns their tasks to QUEUED (FR-06).
+func (s *Store) ExpireLeases(ctx context.Context, now time.Time) ([]protocol.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT task_id, assigned_worker_id FROM tasks
+WHERE assigned_worker_id != '' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+AND state IN ('LEASED', 'RUNNING')`, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	type expired struct {
+		taskID   string
+		workerID string
+	}
+	var list []expired
+	for rows.Next() {
+		var e expired
+		if err := rows.Scan(&e.taskID, &e.workerID); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		list = append(list, e)
+	}
+	_ = rows.Close()
+
+	for _, e := range list {
+		_, err = tx.ExecContext(ctx, `
+UPDATE workers SET status = 'OFFLINE', current_task_id = ''
+WHERE worker_id = ?`, e.workerID)
+		if err != nil {
+			return nil, err
+		}
+		// Release file reservations held by the expired task so other workers aren't blocked.
+		_, _ = tx.ExecContext(ctx, `DELETE FROM file_reservations WHERE task_id = ?`, e.taskID)
+
+		var retryCount, maxRetries int
+		_ = tx.QueryRowContext(ctx, `SELECT retry_count, max_retries FROM tasks WHERE task_id = ?`, e.taskID).Scan(&retryCount, &maxRetries)
+		nextState := "QUEUED"
+		errMsg := "lease expired on worker " + e.workerID
+		if maxRetries > 0 && retryCount >= maxRetries {
+			nextState = "FAILED"
+			errMsg = fmt.Sprintf("lease expired on worker %s (max retries %d exhausted)", e.workerID, maxRetries)
+		}
+		_, err = tx.ExecContext(ctx, `
+UPDATE tasks SET state = ?, assigned_worker_id = '', lease_expires_at = NULL, session_id = '',
+retry_count = retry_count + 1, last_error = ?, updated_at = ?
+WHERE task_id = ?`, nextState, errMsg, formatTime(now), e.taskID)
+		if err != nil {
+			return nil, err
+		}
+		_, _ = tx.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, 'LEASE_EXPIRED', 'hub', ?, ?)`,
+			e.taskID, mustJSON(map[string]any{"worker_id": e.workerID, "next_state": nextState, "retry_count": retryCount + 1}), formatTime(now))
+	}
+
+	// Also mark idle workers OFFLINE if heartbeat is stale (> 2 minutes).
+	staleCutoff := now.Add(-2 * time.Minute)
+	_, _ = tx.ExecContext(ctx, `
+UPDATE workers SET status = 'OFFLINE'
+WHERE status = 'ONLINE' AND last_heartbeat <= ?`, formatTime(staleCutoff))
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	out := make([]protocol.Task, 0, len(list))
+	for _, e := range list {
+		if t, err := s.GetTask(ctx, e.taskID); err == nil {
+			out = append(out, *t)
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
