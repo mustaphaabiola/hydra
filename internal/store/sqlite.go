@@ -1371,3 +1371,42 @@ func depsSatisfiedTx(ctx context.Context, tx *sql.Tx, deps []string) bool {
 	}
 	return true
 }
+
+// PropagateFailedDependencies marks any QUEUED task as FAILED if one of its upstream dependencies FAILED or was CANCELLED.
+func (s *Store) PropagateFailedDependencies(ctx context.Context) (int, error) {
+	tasks, err := s.ListTasks(ctx)
+	if err != nil {
+		return 0, err
+	}
+	stateByID := make(map[string]protocol.TaskState, len(tasks))
+	for _, t := range tasks {
+		stateByID[t.ID] = t.State
+	}
+
+	failedCount := 0
+	// Loop until fixed point so multi-hop chains propagate in one sweep.
+	for {
+		progressed := false
+		for _, t := range tasks {
+			if stateByID[t.ID] != protocol.TaskStateQueued || len(t.DependsOn) == 0 {
+				continue
+			}
+			for _, depID := range t.DependsOn {
+				dst := stateByID[depID]
+				if dst == protocol.TaskStateFailed || dst == protocol.TaskStateCancelled {
+					reason := fmt.Sprintf("upstream dependency %s ended in %s", depID, dst)
+					if _, err := s.TransitionTask(ctx, t.ID, protocol.TaskStateFailed, "dag-scheduler", reason); err == nil {
+						stateByID[t.ID] = protocol.TaskStateFailed
+						failedCount++
+						progressed = true
+					}
+					break
+				}
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return failedCount, nil
+}
