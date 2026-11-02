@@ -1255,6 +1255,81 @@ WHERE status = 'ONLINE' AND last_heartbeat <= ?`, formatTime(staleCutoff))
 	return out, nil
 }
 
+func (s *Store) EnqueueSteer(ctx context.Context, taskID, targetWorkerID, sender, message string) (*protocol.SteerMessage, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO steer_messages (task_id, target_worker_id, sender, message, created_at)
+VALUES (?, ?, ?, ?, ?)`, taskID, targetWorkerID, sender, message, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	_ = s.AppendEvent(ctx, taskID, "STEER_ENQUEUED", sender, mustJSON(map[string]any{"steer_id": id, "message": message}))
+	return &protocol.SteerMessage{
+		ID:             id,
+		TaskID:         taskID,
+		TargetWorkerID: targetWorkerID,
+		Sender:         sender,
+		Message:        message,
+		CreatedAt:      now,
+	}, nil
+}
+
+func (s *Store) GetPendingSteers(ctx context.Context, taskID string) ([]protocol.SteerMessage, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, task_id, target_worker_id, sender, message, delivered_at, acked_at, created_at
+FROM steer_messages
+WHERE task_id = ? AND acked_at IS NULL
+ORDER BY id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.SteerMessage{}
+	for rows.Next() {
+		var (
+			m           protocol.SteerMessage
+			deliveredAt sql.NullString
+			ackedAt     sql.NullString
+			createdAt   string
+		)
+		if err := rows.Scan(&m.ID, &m.TaskID, &m.TargetWorkerID, &m.Sender, &m.Message, &deliveredAt, &ackedAt, &createdAt); err != nil {
+			return nil, err
+		}
+		m.DeliveredAt = parseTimePtr(deliveredAt)
+		m.AckedAt = parseTimePtr(ackedAt)
+		m.CreatedAt = parseTime(createdAt)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkSteerDelivered(ctx context.Context, steerID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE steer_messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL`,
+		formatTime(time.Now().UTC()), steerID)
+	return err
+}
+
+func (s *Store) AckSteer(ctx context.Context, steerID int64, workerID string) error {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE steer_messages SET acked_at = ?, delivered_at = COALESCE(delivered_at, ?)
+WHERE id = ?`, formatTime(now), formatTime(now), steerID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	var taskID string
+	_ = s.db.QueryRowContext(ctx, `SELECT task_id FROM steer_messages WHERE id = ?`, steerID).Scan(&taskID)
+	if taskID != "" {
+		_ = s.AppendEvent(ctx, taskID, "STEER_ACKED", workerID, mustJSON(map[string]any{"steer_id": steerID}))
+	}
+	return nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
