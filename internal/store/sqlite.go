@@ -1410,3 +1410,127 @@ func (s *Store) PropagateFailedDependencies(ctx context.Context) (int, error) {
 	}
 	return failedCount, nil
 }
+
+// GetRuntimeConfig returns the active default repo/repo_url/base_branch/default_tags stored in SQLite.
+func (s *Store) GetRuntimeConfig(ctx context.Context) (protocol.RuntimeConfig, error) {
+	cfg := protocol.RuntimeConfig{DefaultTags: []string{}}
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM kv_config`)
+	if err != nil {
+		return cfg, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if rows.Scan(&k, &v) == nil {
+			switch k {
+			case "repo":
+				cfg.Repo = v
+			case "repo_url":
+				cfg.RepoURL = v
+			case "base_branch":
+				cfg.BaseBranch = v
+			case "default_tags":
+				var tags []string
+				if json.Unmarshal([]byte(v), &tags) == nil {
+					cfg.DefaultTags = tags
+				}
+			case "default_model":
+				cfg.DefaultModel = v
+			case "fallback_order":
+				var order []string
+				if json.Unmarshal([]byte(v), &order) == nil {
+					cfg.FallbackOrder = order
+				}
+			case "max_spend_usd":
+				_ = json.Unmarshal([]byte(v), &cfg.MaxSpendUSD)
+			case "spent_usd":
+				_ = json.Unmarshal([]byte(v), &cfg.SpentUSD)
+			case "max_tokens":
+				_ = json.Unmarshal([]byte(v), &cfg.MaxTokens)
+			case "input_tokens":
+				_ = json.Unmarshal([]byte(v), &cfg.InputTokens)
+			case "output_tokens":
+				_ = json.Unmarshal([]byte(v), &cfg.OutputTokens)
+			case "routing_policy":
+				cfg.RoutingPolicy = v
+			case "issue_intake_label":
+				cfg.IssueIntakeLabel = v
+			}
+		}
+	}
+	return cfg, rows.Err()
+}
+
+// SetRuntimeConfig persists active default repo/repo_url/base_branch/default_tags.
+func (s *Store) SetRuntimeConfig(ctx context.Context, cfg protocol.RuntimeConfig) (protocol.RuntimeConfig, error) {
+	upsert := func(k, v string) error {
+		_, err := s.db.ExecContext(ctx, `
+INSERT INTO kv_config (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, k, v)
+		return err
+	}
+	if cfg.Repo != "" {
+		if err := upsert("repo", cfg.Repo); err != nil {
+			return cfg, err
+		}
+		if cfg.RepoURL == "" {
+			_ = upsert("repo_url", "https://github.com/"+strings.Trim(cfg.Repo, "/")+".git")
+		}
+	}
+	if cfg.RepoURL != "" {
+		if err := upsert("repo_url", cfg.RepoURL); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.BaseBranch != "" {
+		if err := upsert("base_branch", cfg.BaseBranch); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.DefaultTags != nil {
+		clean := make([]string, 0, len(cfg.DefaultTags))
+		seen := make(map[string]bool)
+		for _, t := range cfg.DefaultTags {
+			t = strings.TrimSpace(t)
+			k := strings.ToLower(t)
+			if t != "" && !seen[k] {
+				seen[k] = true
+				clean = append(clean, t)
+			}
+		}
+		if err := upsert("default_tags", mustJSON(clean)); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.DefaultModel != "" {
+		if err := upsert("default_model", strings.TrimSpace(cfg.DefaultModel)); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.FallbackOrder != nil {
+		if err := upsert("fallback_order", mustJSON(cfg.FallbackOrder)); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.MaxSpendUSD > 0 {
+		if err := upsert("max_spend_usd", fmt.Sprintf("%.6f", cfg.MaxSpendUSD)); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.MaxTokens > 0 {
+		if err := upsert("max_tokens", fmt.Sprintf("%d", cfg.MaxTokens)); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.RoutingPolicy != "" {
+		if err := upsert("routing_policy", strings.ToLower(strings.TrimSpace(cfg.RoutingPolicy))); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.IssueIntakeLabel != "" {
+		if err := upsert("issue_intake_label", strings.TrimSpace(cfg.IssueIntakeLabel)); err != nil {
+			return cfg, err
+		}
+	}
+	return s.GetRuntimeConfig(ctx)
+}
