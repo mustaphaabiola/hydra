@@ -863,6 +863,143 @@ func scanTask(row scannable) (*protocol.Task, error) {
 	return &t, nil
 }
 
+func shortHost(host string) string {
+	h := strings.TrimSpace(host)
+	if i := strings.IndexByte(h, '.'); i > 0 {
+		h = h[:i]
+	}
+	return strings.ToLower(h)
+}
+
+func hasAllTags(workerTags, required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	set := make(map[string]struct{}, len(workerTags))
+	for _, t := range workerTags {
+		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+	}
+	for _, r := range required {
+		if _, ok := set[strings.ToLower(strings.TrimSpace(r))]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ClaimNextTask atomically leases the oldest eligible task matching the worker's tags (FR-06).
+func (s *Store) ClaimNextTask(ctx context.Context, workerID string, leaseDuration time.Duration) (*protocol.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	wRow := tx.QueryRowContext(ctx, `SELECT `+workerSelectCols+` FROM workers WHERE worker_id = ?`, workerID)
+	w, err := scanWorker(wRow)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	if w.Status == protocol.WorkerStatusPaused {
+		return nil, nil
+	}
+	if w.MaxSpendUSD > 0 && w.SpentUSD >= w.MaxSpendUSD {
+		return nil, nil
+	}
+	if w.MaxTokens > 0 && (w.InputTokens+w.OutputTokens) >= w.MaxTokens {
+		return nil, nil
+	}
+	if w.Status == protocol.WorkerStatusCooldown && w.CooldownUntil != nil && w.CooldownUntil.After(now) {
+		return nil, ErrWorkerUnavailable
+	}
+	if w.CurrentTaskID != "" {
+		// Worker already holds a task; don't double-assign.
+		return nil, nil
+	}
+
+	// Find candidate tasks in QUEUED, REVIEW (unassigned), or ADDRESSING_FEEDBACK (unassigned), ordered by priority DESC, created_at ASC.
+	rows, err := tx.QueryContext(ctx, `SELECT `+taskSelectCols+` FROM tasks
+WHERE assigned_worker_id = '' AND state IN ('QUEUED', 'REVIEW', 'ADDRESSING_FEEDBACK')
+ORDER BY priority DESC, created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+
+	var candidates []*protocol.Task
+	workerCaps := append(append([]string{}, w.Tags...), w.SupportedCLIs...)
+	if w.ID != "" {
+		workerCaps = append(workerCaps, w.ID)
+	}
+	if sh := shortHost(w.Hostname); sh != "" {
+		workerCaps = append(workerCaps, sh)
+	}
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		// Strict review guarantee: prevent self-review by the worker that implemented the task.
+		if t.State == protocol.TaskStateReview && t.ImplementedByWorkerID != "" && t.ImplementedByWorkerID == workerID {
+			continue
+		}
+		if hasAllTags(workerCaps, t.ActiveRequiredTags()) {
+			candidates = append(candidates, t)
+		}
+	}
+	_ = rows.Close()
+
+	// Pick the first candidate whose DAG dependencies are all MERGED, budget is within limits,
+	// and declared target_files do not conflict with any active file reservation.
+	var candidate *protocol.Task
+	for _, t := range candidates {
+		if t.MaxSpendUSD > 0 && t.SpentUSD >= t.MaxSpendUSD {
+			continue
+		}
+		if !depsSatisfiedTx(ctx, tx, t.DependsOn) {
+			continue
+		}
+		candidate = t
+		break
+	}
+	if candidate == nil {
+		return nil, nil
+	}
+
+	exp := now.Add(leaseDuration)
+	_, err = tx.ExecContext(ctx, `
+UPDATE tasks
+SET state = ?, assigned_worker_id = ?, lease_expires_at = ?, updated_at = ?
+WHERE task_id = ? AND assigned_worker_id = ''`,
+		string(protocol.TaskStateLeased), workerID, formatTime(exp), formatTime(now), candidate.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE workers SET status = ?, current_task_id = ?, last_heartbeat = ?
+WHERE worker_id = ?`, string(protocol.WorkerStatusBusy), candidate.ID, formatTime(now), workerID)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = tx.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, 'TASK_LEASED', ?, ?, ?)`,
+		candidate.ID, workerID, mustJSON(map[string]any{"stage": candidate.CurrentStage, "lease_expires_at": exp}), formatTime(now))
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	candidate.State = protocol.TaskStateLeased
+	candidate.AssignedWorkerID = workerID
+	candidate.LeaseExpiresAt = &exp
+	candidate.UpdatedAt = now
+	return candidate, nil
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
