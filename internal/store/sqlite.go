@@ -1000,6 +1000,181 @@ VALUES (?, 'TASK_LEASED', ?, ?, ?)`,
 	return candidate, nil
 }
 
+// TransitionTask updates a task's state with deterministic state-machine validation (FR-05).
+func (s *Store) TransitionTask(ctx context.Context, taskID string, to protocol.TaskState, actor, reason string) (*protocol.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE task_id = ?`, taskID))
+	if err != nil {
+		return nil, err
+	}
+
+	if !protocol.ValidTransition(t.State, to) {
+		return nil, fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, t.State, to)
+	}
+
+	now := time.Now().UTC()
+	releaseWorker := to == protocol.TaskStateQueued || to == protocol.TaskStateCIPending ||
+		to == protocol.TaskStateReview || to == protocol.TaskStateApproved ||
+		to == protocol.TaskStateMerged || to == protocol.TaskStateFailed || to == protocol.TaskStateCancelled
+
+	assigned := t.AssignedWorkerID
+	leaseExp := formatTimePtr(t.LeaseExpiresAt)
+	if releaseWorker {
+		if assigned != "" {
+			_, _ = tx.ExecContext(ctx, `
+UPDATE workers SET current_task_id = '', status = CASE WHEN status = 'BUSY' THEN 'ONLINE' ELSE status END
+WHERE worker_id = ? AND current_task_id = ?`, assigned, taskID)
+		}
+		assigned = ""
+		leaseExp = sql.NullString{}
+	} else if to == protocol.TaskStateNeedsInput {
+		// Tasks waiting on human intervention (including checkpoint push failures) must never expire back to QUEUED.
+		leaseExp = sql.NullString{}
+	}
+
+	lastErr := t.LastError
+	if to == protocol.TaskStateFailed || to == protocol.TaskStateCancelled || (to == protocol.TaskStateNeedsInput && reason != "") {
+		lastErr = reason
+	}
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE tasks SET state = ?, assigned_worker_id = ?, lease_expires_at = ?, last_error = ?, updated_at = ?
+WHERE task_id = ?`, string(to), assigned, leaseExp, lastErr, formatTime(now), taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = tx.ExecContext(ctx, `
+INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
+VALUES (?, 'STATE_TRANSITION', ?, ?, ?)`,
+		taskID, actor, mustJSON(map[string]any{"from": t.State, "to": to, "reason": reason}), formatTime(now))
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, taskID)
+}
+
+// UpdateTaskFields updates mutable task metadata (branch, commit, PR, CI, summary, stage, etc.).
+type TaskUpdate struct {
+	CurrentStage          *int
+	Branch                *string
+	LastCommitSHA         *string
+	LastCheckpointSHA     *string
+	ChangedFiles          *[]string
+	PRNumber              *int
+	PRURL                 *string
+	CIStatus              *string
+	Summary               *string
+	LastError             *string
+	SessionID             *string
+	NeedsRebase           *bool
+	ImplementedByWorkerID *string
+	ReviewedByWorkerID    *string
+	ReviewedCommitSHA     *string
+	ReviewStatus          *string
+	ReviewRounds          *int
+	CIFixAttempts         *int
+}
+
+func (s *Store) UpdateTaskFields(ctx context.Context, taskID string, upd TaskUpdate) (*protocol.Task, error) {
+	sets := []string{"updated_at = ?"}
+	args := []any{formatTime(time.Now().UTC())}
+
+	if upd.CurrentStage != nil {
+		sets = append(sets, "current_stage = ?")
+		args = append(args, *upd.CurrentStage)
+	}
+	if upd.Branch != nil {
+		sets = append(sets, "branch = ?")
+		args = append(args, *upd.Branch)
+	}
+	if upd.LastCommitSHA != nil {
+		sets = append(sets, "last_commit_sha = ?")
+		args = append(args, *upd.LastCommitSHA)
+	}
+	if upd.LastCheckpointSHA != nil {
+		sets = append(sets, "last_checkpoint_sha = ?")
+		args = append(args, *upd.LastCheckpointSHA)
+	}
+	if upd.ChangedFiles != nil {
+		sets = append(sets, "changed_files = ?")
+		args = append(args, mustJSON(*upd.ChangedFiles))
+	}
+	if upd.PRNumber != nil {
+		sets = append(sets, "pr_number = ?")
+		args = append(args, *upd.PRNumber)
+	}
+	if upd.PRURL != nil {
+		sets = append(sets, "pr_url = ?")
+		args = append(args, *upd.PRURL)
+	}
+	if upd.CIStatus != nil {
+		sets = append(sets, "ci_status = ?")
+		args = append(args, *upd.CIStatus)
+	}
+	if upd.Summary != nil {
+		sets = append(sets, "summary = ?")
+		args = append(args, *upd.Summary)
+	}
+	if upd.LastError != nil {
+		sets = append(sets, "last_error = ?")
+		args = append(args, *upd.LastError)
+	}
+	if upd.SessionID != nil {
+		sets = append(sets, "session_id = ?")
+		args = append(args, *upd.SessionID)
+	}
+	if upd.NeedsRebase != nil {
+		v := 0
+		if *upd.NeedsRebase {
+			v = 1
+		}
+		sets = append(sets, "needs_rebase = ?")
+		args = append(args, v)
+	}
+	if upd.ImplementedByWorkerID != nil {
+		sets = append(sets, "implemented_by_worker_id = ?")
+		args = append(args, *upd.ImplementedByWorkerID)
+	}
+	if upd.ReviewedByWorkerID != nil {
+		sets = append(sets, "reviewed_by_worker_id = ?")
+		args = append(args, *upd.ReviewedByWorkerID)
+	}
+	if upd.ReviewedCommitSHA != nil {
+		sets = append(sets, "reviewed_commit_sha = ?")
+		args = append(args, *upd.ReviewedCommitSHA)
+	}
+	if upd.ReviewStatus != nil {
+		sets = append(sets, "review_status = ?")
+		args = append(args, *upd.ReviewStatus)
+	}
+	if upd.ReviewRounds != nil {
+		sets = append(sets, "review_rounds = ?")
+		args = append(args, *upd.ReviewRounds)
+	}
+	if upd.CIFixAttempts != nil {
+		sets = append(sets, "ci_fix_attempts = ?")
+		args = append(args, *upd.CIFixAttempts)
+	}
+
+	args = append(args, taskID)
+	q := "UPDATE tasks SET " + strings.Join(sets, ", ") + " WHERE task_id = ?"
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetTask(ctx, taskID)
+}
+
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
