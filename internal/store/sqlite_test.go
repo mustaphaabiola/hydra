@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"testing"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 func TestStoreLeasingCooldownAndExpiry(t *testing.T) {
@@ -175,5 +176,80 @@ func TestExpireLeasesDoesNotRequeueNeedsInput(t *testing.T) {
 	after, _ := st.GetTask(ctx, task.ID)
 	if after.State != protocol.TaskStateNeedsInput {
 		t.Fatalf("expected task to remain NEEDS_INPUT, got %s", after.State)
+	}
+}
+
+func TestStoreDAGOrderingCyclesAndFailurePropagation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.RegisterWorker(ctx, protocol.RegisterWorkerRequest{
+		WorkerID: "codex-1", Hostname: "m1", SupportedCLIs: []string{"codex"}, Tags: []string{"codex"},
+	})
+	_, _ = st.RegisterWorker(ctx, protocol.RegisterWorkerRequest{
+		WorkerID: "codex-2", Hostname: "m2", SupportedCLIs: []string{"codex"}, Tags: []string{"codex"},
+	})
+
+	// 1. Cycle must be rejected.
+	_, err = st.CreateDAG(ctx, protocol.DispatchDAGRequest{
+		Tasks: []protocol.DAGTaskSpec{
+			{Ref: "a", Title: "A", Prompt: "do A", DependsOn: []string{"b"}},
+			{Ref: "b", Title: "B", Prompt: "do B", DependsOn: []string{"a"}},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected cycle error, got nil")
+	}
+
+	// 2. Diamond DAG: root -> (left, right) -> final.
+	dag, err := st.CreateDAG(ctx, protocol.DispatchDAGRequest{
+		Tasks: []protocol.DAGTaskSpec{
+			{Ref: "root", Title: "Schema", Prompt: "create schema", RequiredTags: []string{"codex"}},
+			{Ref: "left", Title: "API", Prompt: "build api", RequiredTags: []string{"codex"}, DependsOn: []string{"root"}},
+			{Ref: "right", Title: "CLI", Prompt: "build cli", RequiredTags: []string{"codex"}, DependsOn: []string{"root"}},
+			{Ref: "final", Title: "E2E", Prompt: "integrate", RequiredTags: []string{"codex"}, DependsOn: []string{"left", "right"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create dag: %v", err)
+	}
+	rootID := dag.RefMap["root"]
+	leftID := dag.RefMap["left"]
+	rightID := dag.RefMap["right"]
+	finalID := dag.RefMap["final"]
+
+	// Only root is claimable initially.
+	c1, err := st.ClaimNextTask(ctx, "codex-1", time.Minute)
+	if err != nil || c1 == nil || c1.ID != rootID {
+		t.Fatalf("expected codex-1 to claim root, got %v err=%v", c1, err)
+	}
+	c2, err := st.ClaimNextTask(ctx, "codex-2", time.Minute)
+	if err != nil || c2 != nil {
+		t.Fatalf("expected no other task claimable before root merges, got %v err=%v", c2, err)
+	}
+
+	// Merge root -> both left and right become claimable in parallel!
+	_, _ = st.TransitionTask(ctx, rootID, protocol.TaskStateApproved, "hub", "ok")
+	_, _ = st.TransitionTask(ctx, rootID, protocol.TaskStateMerged, "hub", "merged")
+
+	c1, _ = st.ClaimNextTask(ctx, "codex-1", time.Minute)
+	c2, _ = st.ClaimNextTask(ctx, "codex-2", time.Minute)
+	if c1 == nil || c2 == nil || c1.ID == c2.ID || (c1.ID != leftID && c1.ID != rightID) {
+		t.Fatalf("expected left and right claimed in parallel, got c1=%v c2=%v", c1, c2)
+	}
+
+	// If left fails, final must be automatically marked FAILED by failure propagation.
+	_, _ = st.TransitionTask(ctx, leftID, protocol.TaskStateFailed, "codex-1", "boom")
+	n, err := st.PropagateFailedDependencies(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 propagated failure, got n=%d err=%v", n, err)
+	}
+	fin, _ := st.GetTask(ctx, finalID)
+	if fin.State != protocol.TaskStateFailed {
+		t.Fatalf("expected final task FAILED after upstream failure, got %s", fin.State)
 	}
 }
