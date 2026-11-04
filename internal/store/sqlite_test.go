@@ -132,3 +132,48 @@ func TestStoreLeasingCooldownAndExpiry(t *testing.T) {
 		t.Fatalf("expected 0 pending steers after ack, got %d", len(pending))
 	}
 }
+
+func TestExpireLeasesDoesNotRequeueNeedsInput(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.RegisterWorker(ctx, protocol.RegisterWorkerRequest{
+		WorkerID: "w-1", Hostname: "m1", SupportedCLIs: []string{"codex"}, Tags: []string{"codex"},
+	})
+	task, err := st.CreateTask(ctx, protocol.DispatchTaskRequest{
+		Title: "Checkpoint protected", Prompt: "work", RequiredTags: []string{"codex"},
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	if _, err := st.ClaimNextTask(ctx, "w-1", 10*time.Millisecond); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if _, err := st.TransitionTask(ctx, task.ID, protocol.TaskStateRunning, "w-1", "running"); err != nil {
+		t.Fatalf("running: %v", err)
+	}
+	held, err := st.TransitionTask(ctx, task.ID, protocol.TaskStateNeedsInput, "w-1", "checkpoint push failed")
+	if err != nil {
+		t.Fatalf("needs_input: %v", err)
+	}
+	if held.LeaseExpiresAt != nil {
+		t.Fatalf("expected nil lease_expires_at in NEEDS_INPUT, got %v", held.LeaseExpiresAt)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	expired, err := st.ExpireLeases(ctx, time.Now().UTC().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("expire leases: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Fatalf("expected 0 expired tasks for NEEDS_INPUT, got %+v", expired)
+	}
+	after, _ := st.GetTask(ctx, task.ID)
+	if after.State != protocol.TaskStateNeedsInput {
+		t.Fatalf("expected task to remain NEEDS_INPUT, got %s", after.State)
+	}
+}
