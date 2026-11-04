@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
@@ -338,4 +339,113 @@ func (s *Store) ListFileReservations(ctx context.Context) ([]protocol.FileReserv
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SendPeerMessage(ctx context.Context, req protocol.SendPeerMessageRequest) (*protocol.PeerMessage, error) {
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, errors.New("message body is required")
+	}
+	from := strings.TrimSpace(req.From)
+	if from == "" {
+		from = "commander"
+	}
+	to := strings.TrimSpace(req.To)
+	if to == "" {
+		to = "*"
+	}
+	now := time.Now().UTC()
+	wakeReq := 0
+	if req.Wake {
+		wakeReq = 1
+	}
+	source := strings.TrimSpace(req.Source)
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO peer_messages (from_agent, source, to_agent, topic, reply_to_id, body, wake_requested, woken, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`, from, source, to, strings.TrimSpace(req.Topic), req.ReplyToID, req.Body, wakeReq, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &protocol.PeerMessage{
+		ID:            id,
+		From:          from,
+		Source:        source,
+		To:            to,
+		Topic:         strings.TrimSpace(req.Topic),
+		ReplyToID:     req.ReplyToID,
+		Body:          req.Body,
+		WakeRequested: req.Wake,
+		CreatedAt:     now,
+	}, nil
+}
+
+func (s *Store) SetPeerMessageWoken(ctx context.Context, msgID int64, woken bool) error {
+	val := 0
+	if woken {
+		val = 1
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE peer_messages SET woken = ? WHERE id = ?`, val, msgID)
+	return err
+}
+
+func (s *Store) ListPeerMessages(ctx context.Context, to string, unconsumedOnly bool, limit int) ([]protocol.PeerMessage, error) {
+	return s.ListPeerMessagesFiltered(ctx, to, "", unconsumedOnly, limit)
+}
+
+func (s *Store) ListPeerMessagesFiltered(ctx context.Context, to, topic string, unconsumedOnly bool, limit int) ([]protocol.PeerMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var q strings.Builder
+	var args []any
+	q.WriteString(`SELECT id, from_agent, source, to_agent, topic, reply_to_id, body, wake_requested, woken, created_at, consumed_at, consumed_by FROM peer_messages WHERE 1=1`)
+	if to != "" {
+		q.WriteString(` AND (to_agent = ? OR to_agent = '*')`)
+		args = append(args, to)
+	}
+	if topic != "" {
+		q.WriteString(` AND LOWER(topic) = LOWER(?)`)
+		args = append(args, strings.TrimSpace(topic))
+	}
+	if unconsumedOnly {
+		q.WriteString(` AND consumed_at IS NULL`)
+	}
+	q.WriteString(` ORDER BY id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.PeerMessage{}
+	for rows.Next() {
+		var m protocol.PeerMessage
+		var wakeReq, woken int
+		var crS string
+		var consS sql.NullString
+		if err := rows.Scan(&m.ID, &m.From, &m.Source, &m.To, &m.Topic, &m.ReplyToID, &m.Body, &wakeReq, &woken, &crS, &consS, &m.ConsumedBy); err != nil {
+			return nil, err
+		}
+		m.WakeRequested = wakeReq != 0
+		m.Woken = woken != 0
+		m.CreatedAt = parseTime(crS)
+		m.ConsumedAt = parseTimePtr(consS)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AckPeerMessage(ctx context.Context, msgID int64, consumer string) error {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE peer_messages SET consumed_at = ?, consumed_by = ? WHERE id = ?`, formatTime(now), consumer, msgID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
