@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	_ "modernc.org/sqlite"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	_ "modernc.org/sqlite"
 )
 
 var (
@@ -327,6 +328,8 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
+// --- Workers ---
+
 func (s *Store) RegisterWorker(ctx context.Context, req protocol.RegisterWorkerRequest) (*protocol.Worker, error) {
 	if req.WorkerID == "" {
 		return nil, errors.New("worker_id is required")
@@ -581,6 +584,8 @@ func (s *Store) SetWorkerPaused(ctx context.Context, workerID string, paused boo
 	}
 	return s.GetWorker(ctx, workerID)
 }
+
+// --- Tasks ---
 
 func (s *Store) CreateTask(ctx context.Context, req protocol.DispatchTaskRequest) (*protocol.Task, error) {
 	if strings.TrimSpace(req.Title) == "" {
@@ -950,6 +955,19 @@ ORDER BY priority DESC, created_at ASC`)
 	}
 	_ = rows.Close()
 
+	// Purge expired file reservations and load active ones to enforce pre-execution file locking.
+	_, _ = tx.ExecContext(ctx, `DELETE FROM file_reservations WHERE expires_at <= ?`, formatTime(now))
+	var activeRes []protocol.FileReservation
+	if resRows, rerr := tx.QueryContext(ctx, `SELECT path, worker_id, task_id FROM file_reservations`); rerr == nil {
+		for resRows.Next() {
+			var r protocol.FileReservation
+			if resRows.Scan(&r.Path, &r.WorkerID, &r.TaskID) == nil {
+				activeRes = append(activeRes, r)
+			}
+		}
+		_ = resRows.Close()
+	}
+
 	// Pick the first candidate whose DAG dependencies are all MERGED, budget is within limits,
 	// and declared target_files do not conflict with any active file reservation.
 	var candidate *protocol.Task
@@ -960,11 +978,30 @@ ORDER BY priority DESC, created_at ASC`)
 		if !depsSatisfiedTx(ctx, tx, t.DependsOn) {
 			continue
 		}
+		if len(t.TargetFiles) > 0 && hasReservationConflict(t.ID, t.TargetFiles, activeRes) {
+			continue
+		}
 		candidate = t
 		break
 	}
 	if candidate == nil {
 		return nil, nil
+	}
+
+	// Atomically reserve declared target_files for this task before execution starts (Orbit-style).
+	if len(candidate.TargetFiles) > 0 {
+		resExp := now.Add(30 * time.Minute)
+		for _, raw := range candidate.TargetFiles {
+			p := normalizeResPath(raw)
+			if p == "" {
+				continue
+			}
+			_, _ = tx.ExecContext(ctx, `
+INSERT INTO file_reservations (path, worker_id, task_id, expires_at, created_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET worker_id = excluded.worker_id, task_id = excluded.task_id, expires_at = excluded.expires_at`,
+				p, workerID, candidate.ID, formatTime(resExp), formatTime(now))
+		}
 	}
 
 	exp := now.Add(leaseDuration)
@@ -1255,6 +1292,8 @@ WHERE status = 'ONLINE' AND last_heartbeat <= ?`, formatTime(staleCutoff))
 	return out, nil
 }
 
+// --- Steer Queue (FR-20) ---
+
 func (s *Store) EnqueueSteer(ctx context.Context, taskID, targetWorkerID, sender, message string) (*protocol.SteerMessage, error) {
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
@@ -1329,6 +1368,8 @@ WHERE id = ?`, formatTime(now), formatTime(now), steerID)
 	}
 	return nil
 }
+
+// --- Events ---
 
 func (s *Store) AppendEvent(ctx context.Context, taskID, eventType, actor, payload string) error {
 	_, err := s.db.ExecContext(ctx, `

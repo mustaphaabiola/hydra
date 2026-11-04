@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -175,4 +177,165 @@ func (s *Store) UpdateTaskMergeAndDeployment(ctx context.Context, taskID, mergeS
 		}
 	}
 	return nil
+}
+
+func normalizeResPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = filepath.ToSlash(filepath.Clean(p))
+	p = strings.TrimPrefix(p, "./")
+	return p
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
+		return true
+	}
+	// Support glob patterns like internal/hub/*.go
+	if strings.ContainsAny(a, "*?[") {
+		if ok, _ := filepath.Match(a, b); ok {
+			return true
+		}
+	}
+	if strings.ContainsAny(b, "*?[") {
+		if ok, _ := filepath.Match(b, a); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReservationConflict(taskID string, targetFiles []string, active []protocol.FileReservation) bool {
+	for _, raw := range targetFiles {
+		p := normalizeResPath(raw)
+		if p == "" {
+			continue
+		}
+		for _, r := range active {
+			if r.TaskID != taskID && pathsOverlap(p, r.Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ReserveFiles atomically reserves one or more file/directory paths for a task/worker.
+func (s *Store) ReserveFiles(ctx context.Context, req protocol.ReserveFilesRequest) ([]protocol.FileReservation, error) {
+	if req.TaskID == "" || len(req.Paths) == 0 {
+		return nil, errors.New("task_id and paths are required")
+	}
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	now := time.Now().UTC()
+	exp := now.Add(ttl)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Purge expired reservations first.
+	_, _ = tx.ExecContext(ctx, `DELETE FROM file_reservations WHERE expires_at <= ?`, formatTime(now))
+
+	// Load remaining active reservations to check overlap.
+	rows, err := tx.QueryContext(ctx, `SELECT path, worker_id, task_id, expires_at, created_at FROM file_reservations`)
+	if err != nil {
+		return nil, err
+	}
+	var existing []protocol.FileReservation
+	for rows.Next() {
+		var r protocol.FileReservation
+		var expS, crS string
+		if rows.Scan(&r.Path, &r.WorkerID, &r.TaskID, &expS, &crS) == nil {
+			r.ExpiresAt = parseTime(expS)
+			r.CreatedAt = parseTime(crS)
+			existing = append(existing, r)
+		}
+	}
+	_ = rows.Close()
+
+	cleanPaths := make([]string, 0, len(req.Paths))
+	for _, raw := range req.Paths {
+		p := normalizeResPath(raw)
+		if p == "" {
+			continue
+		}
+		for _, ex := range existing {
+			if ex.TaskID != req.TaskID && pathsOverlap(p, ex.Path) {
+				return nil, fmt.Errorf("%w: %q overlaps with %q held by task %s (%s)", ErrFileReserved, p, ex.Path, ex.TaskID, ex.WorkerID)
+			}
+		}
+		cleanPaths = append(cleanPaths, p)
+	}
+
+	out := make([]protocol.FileReservation, 0, len(cleanPaths))
+	for _, p := range cleanPaths {
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO file_reservations (path, worker_id, task_id, expires_at, created_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET worker_id = excluded.worker_id, task_id = excluded.task_id, expires_at = excluded.expires_at`,
+			p, req.WorkerID, req.TaskID, formatTime(exp), formatTime(now))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, protocol.FileReservation{
+			Path:      p,
+			WorkerID:  req.WorkerID,
+			TaskID:    req.TaskID,
+			ExpiresAt: exp,
+			CreatedAt: now,
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReleaseFiles releases all file reservations held by taskID (or specific paths if provided).
+func (s *Store) ReleaseFiles(ctx context.Context, taskID string, paths []string) error {
+	if len(paths) == 0 {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM file_reservations WHERE task_id = ?`, taskID)
+		return err
+	}
+	for _, raw := range paths {
+		p := normalizeResPath(raw)
+		if p != "" {
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM file_reservations WHERE task_id = ? AND path = ?`, taskID, p)
+		}
+	}
+	return nil
+}
+
+// ListFileReservations returns all non-expired file reservations.
+func (s *Store) ListFileReservations(ctx context.Context) ([]protocol.FileReservation, error) {
+	now := time.Now().UTC()
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM file_reservations WHERE expires_at <= ?`, formatTime(now))
+	rows, err := s.db.QueryContext(ctx, `SELECT path, worker_id, task_id, expires_at, created_at FROM file_reservations ORDER BY path ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.FileReservation{}
+	for rows.Next() {
+		var r protocol.FileReservation
+		var expS, crS string
+		if err := rows.Scan(&r.Path, &r.WorkerID, &r.TaskID, &expS, &crS); err != nil {
+			return nil, err
+		}
+		r.ExpiresAt = parseTime(expS)
+		r.CreatedAt = parseTime(crS)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
