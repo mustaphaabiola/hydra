@@ -449,3 +449,68 @@ UPDATE peer_messages SET consumed_at = ?, consumed_by = ? WHERE id = ?`, formatT
 	}
 	return nil
 }
+
+const maxWorkerEventsPerWorker = 200
+
+func (s *Store) RecordWorkerEvent(ctx context.Context, workerID, kind, taskID, message string) (*protocol.WorkerEvent, error) {
+	workerID = strings.TrimSpace(workerID)
+	kind = strings.TrimSpace(kind)
+	if workerID == "" || kind == "" {
+		return nil, errors.New("worker_id and kind are required")
+	}
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO worker_events (worker_id, kind, task_id, message, created_at)
+VALUES (?, ?, ?, ?, ?)`, workerID, kind, strings.TrimSpace(taskID), message, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	// Keep at most maxWorkerEventsPerWorker rows per worker so SQLite stays bounded.
+	_, _ = s.db.ExecContext(ctx, `
+DELETE FROM worker_events
+WHERE worker_id = ? AND id NOT IN (
+	SELECT id FROM worker_events WHERE worker_id = ? ORDER BY id DESC LIMIT ?
+)`, workerID, workerID, maxWorkerEventsPerWorker)
+	return &protocol.WorkerEvent{
+		ID:        id,
+		WorkerID:  workerID,
+		Kind:      kind,
+		TaskID:    strings.TrimSpace(taskID),
+		Message:   message,
+		CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListWorkerEvents(ctx context.Context, workerID string, limit int) ([]protocol.WorkerEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var q strings.Builder
+	var args []any
+	q.WriteString(`SELECT id, worker_id, kind, task_id, message, created_at FROM worker_events WHERE 1=1`)
+	if w := strings.TrimSpace(workerID); w != "" {
+		q.WriteString(` AND worker_id = ?`)
+		args = append(args, w)
+	}
+	q.WriteString(` ORDER BY id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.WorkerEvent{}
+	for rows.Next() {
+		var e protocol.WorkerEvent
+		var crS string
+		if err := rows.Scan(&e.ID, &e.WorkerID, &e.Kind, &e.TaskID, &e.Message, &crS); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = parseTime(crS)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
