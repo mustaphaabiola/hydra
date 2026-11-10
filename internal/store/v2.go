@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
@@ -513,4 +514,131 @@ func (s *Store) ListWorkerEvents(ctx context.Context, workerID string, limit int
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) PutKnowledge(ctx context.Context, req protocol.PutKnowledgeRequest) (*protocol.KnowledgeEntry, error) {
+	key := strings.TrimSpace(req.Key)
+	if key == "" {
+		return nil, errors.New("key is required")
+	}
+	author := strings.TrimSpace(req.Author)
+	if author == "" {
+		author = "commander"
+	}
+	category := strings.ToLower(strings.TrimSpace(req.Category))
+	if category == "" {
+		category = "fact"
+	}
+	status := strings.ToUpper(strings.TrimSpace(req.Status))
+	if status == "" {
+		status = "ACCEPTED"
+	}
+	tags := req.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO shared_knowledge (key, value, category, status, tags, rationale, supersedes, task_id, repo, author, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+	value = excluded.value,
+	category = excluded.category,
+	status = excluded.status,
+	tags = excluded.tags,
+	rationale = excluded.rationale,
+	supersedes = excluded.supersedes,
+	task_id = excluded.task_id,
+	repo = excluded.repo,
+	author = excluded.author,
+	updated_at = excluded.updated_at`,
+		key, req.Value, category, status, mustJSON(tags), req.Rationale, req.Supersedes, req.TaskID, req.Repo, author, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	// If this ADR supersedes an earlier decision, automatically mark the superseded entry as SUPERSEDED.
+	if sup := strings.TrimSpace(req.Supersedes); sup != "" && sup != key {
+		_, _ = s.db.ExecContext(ctx, `UPDATE shared_knowledge SET status = 'SUPERSEDED', updated_at = ? WHERE key = ?`, formatTime(now), sup)
+	}
+	return &protocol.KnowledgeEntry{
+		Key:        key,
+		Value:      req.Value,
+		Category:   category,
+		Status:     status,
+		Tags:       tags,
+		Rationale:  req.Rationale,
+		Supersedes: req.Supersedes,
+		TaskID:     req.TaskID,
+		Repo:       req.Repo,
+		Author:     author,
+		UpdatedAt:  now,
+	}, nil
+}
+
+func (s *Store) ListKnowledge(ctx context.Context) ([]protocol.KnowledgeEntry, error) {
+	return s.SearchKnowledge(ctx, "", "", "", "")
+}
+
+func (s *Store) SearchKnowledge(ctx context.Context, category, status, tag, query string) ([]protocol.KnowledgeEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT key, value, category, status, tags, rationale, supersedes, task_id, repo, author, updated_at
+FROM shared_knowledge ORDER BY key ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	catLow := strings.ToLower(strings.TrimSpace(category))
+	statUp := strings.ToUpper(strings.TrimSpace(status))
+	tagLow := strings.ToLower(strings.TrimSpace(tag))
+	qLow := strings.ToLower(strings.TrimSpace(query))
+
+	out := []protocol.KnowledgeEntry{}
+	for rows.Next() {
+		var k protocol.KnowledgeEntry
+		var tagsJSON, uS string
+		if err := rows.Scan(&k.Key, &k.Value, &k.Category, &k.Status, &tagsJSON, &k.Rationale, &k.Supersedes, &k.TaskID, &k.Repo, &k.Author, &uS); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(tagsJSON), &k.Tags)
+		k.UpdatedAt = parseTime(uS)
+
+		if catLow != "" && strings.ToLower(k.Category) != catLow {
+			continue
+		}
+		if statUp != "" && strings.ToUpper(k.Status) != statUp {
+			continue
+		}
+		if tagLow != "" {
+			found := false
+			for _, t := range k.Tags {
+				if strings.EqualFold(t, tagLow) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		if qLow != "" {
+			hay := strings.ToLower(k.Key + " " + k.Value + " " + k.Rationale + " " + strings.Join(k.Tags, " "))
+			if !strings.Contains(hay, qLow) {
+				continue
+			}
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteKnowledge(ctx context.Context, key string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM shared_knowledge WHERE key = ?`, strings.TrimSpace(key))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
