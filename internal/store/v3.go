@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -130,4 +133,125 @@ func (s *Store) RecordWorkerOutcome(ctx context.Context, workerID string, succee
 	} else {
 		_, _ = s.db.ExecContext(ctx, `UPDATE workers SET tasks_failed = tasks_failed + 1 WHERE worker_id = ?`, workerID)
 	}
+}
+
+// RecommendWorkers scores eligible workers using subscription capacity, token/spend headroom, cooldown history, and policy.
+func (s *Store) RecommendWorkers(ctx context.Context, req protocol.RoutingRecommendRequest) ([]protocol.RoutingRecommendation, error) {
+	workers, err := s.ListWorkers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rc, _ := s.GetRuntimeConfig(ctx)
+	policy := strings.ToLower(strings.TrimSpace(req.Policy))
+	if policy == "" {
+		policy = strings.ToLower(strings.TrimSpace(rc.RoutingPolicy))
+	}
+	if policy == "" {
+		policy = "balanced"
+	}
+
+	now := time.Now().UTC()
+	recs := make([]protocol.RoutingRecommendation, 0, len(workers))
+	for _, w := range workers {
+		if w.Status == protocol.WorkerStatusOffline || w.Status == protocol.WorkerStatusPaused {
+			continue
+		}
+		if w.Status == protocol.WorkerStatusCooldown && w.CooldownUntil != nil && w.CooldownUntil.After(now) {
+			continue
+		}
+		if w.MaxSpendUSD > 0 && w.SpentUSD >= w.MaxSpendUSD {
+			continue
+		}
+		if w.MaxTokens > 0 && (w.InputTokens+w.OutputTokens) >= w.MaxTokens {
+			continue
+		}
+		workerCaps := append(append([]string{}, w.Tags...), w.SupportedCLIs...)
+		if w.ID != "" {
+			workerCaps = append(workerCaps, w.ID)
+		}
+		if sh := shortHost(w.Hostname); sh != "" {
+			workerCaps = append(workerCaps, sh)
+		}
+		if !hasAllTags(workerCaps, req.RequiredTags) {
+			continue
+		}
+
+		score := 100.0
+		reasons := []string{}
+
+		if w.Status == protocol.WorkerStatusOnline {
+			score += 25
+			reasons = append(reasons, "idle")
+		} else if w.Status == protocol.WorkerStatusBusy {
+			score -= 30
+			reasons = append(reasons, "busy")
+		}
+
+		var remSpend float64
+		if w.MaxSpendUSD > 0 {
+			remSpend = w.MaxSpendUSD - w.SpentUSD
+			ratio := remSpend / w.MaxSpendUSD
+			weight := 20.0
+			if policy == "cheapest" || policy == "highest_capacity" {
+				weight = 35.0
+			}
+			score += ratio * weight
+			reasons = append(reasons, fmt.Sprintf("$%.2f budget left", remSpend))
+		}
+
+		var remTokens int64
+		if w.MaxTokens > 0 {
+			remTokens = w.MaxTokens - (w.InputTokens + w.OutputTokens)
+			ratio := float64(remTokens) / float64(w.MaxTokens)
+			weight := 20.0
+			if policy == "highest_capacity" {
+				weight = 40.0
+			}
+			score += ratio * weight
+			reasons = append(reasons, fmt.Sprintf("%d tokens left", remTokens))
+		}
+
+		// Penalize workers that have frequently hit cooldowns or failures.
+		if w.CooldownCount > 0 {
+			score -= float64(w.CooldownCount) * 8.0
+			reasons = append(reasons, fmt.Sprintf("%d cooldowns", w.CooldownCount))
+		}
+		totalRuns := w.TasksCompleted + w.TasksFailed
+		if totalRuns > 0 {
+			successRate := float64(w.TasksCompleted) / float64(totalRuns)
+			score += (successRate - 0.5) * 20.0
+		}
+
+		// Subscription tier boost for high-complexity tasks or highest_capacity policy.
+		tierLow := strings.ToLower(w.SubscriptionTier)
+		if (strings.EqualFold(req.Complexity, "high") || policy == "highest_capacity") &&
+			(strings.Contains(tierLow, "max") || strings.Contains(tierLow, "pro") || strings.Contains(tierLow, "ultra") || strings.Contains(tierLow, "enterprise")) {
+			score += 15
+			reasons = append(reasons, "tier:"+w.SubscriptionTier)
+		}
+		if policy == "cheapest" && (strings.Contains(strings.ToLower(w.Model), "mini") || strings.Contains(strings.ToLower(w.Model), "flash") || strings.Contains(strings.ToLower(w.Model), "haiku")) {
+			score += 15
+			reasons = append(reasons, "low-cost-model")
+		}
+
+		recs = append(recs, protocol.RoutingRecommendation{
+			WorkerID:          w.ID,
+			Score:             score,
+			Reason:            strings.Join(reasons, ", "),
+			Status:            w.Status,
+			Model:             w.Model,
+			SubscriptionTier:  w.SubscriptionTier,
+			Tags:              w.Tags,
+			RemainingSpendUSD: remSpend,
+			RemainingTokens:   remTokens,
+		})
+	}
+
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].Score == recs[j].Score {
+			return recs[i].WorkerID < recs[j].WorkerID
+		}
+		return recs[i].Score > recs[j].Score
+	})
+	return recs, nil
 }
