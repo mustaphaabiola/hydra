@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 // ErrFileReserved is returned when ReserveFiles conflicts with another active lock.
@@ -181,6 +182,8 @@ func (s *Store) UpdateTaskMergeAndDeployment(ctx context.Context, taskID, mergeS
 	return nil
 }
 
+// --- File Reservations (.vibe/ownership) ---
+
 func normalizeResPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -342,6 +345,8 @@ func (s *Store) ListFileReservations(ctx context.Context) ([]protocol.FileReserv
 	return out, rows.Err()
 }
 
+// --- Peer Messaging (.vibe/messages) ---
+
 func (s *Store) SendPeerMessage(ctx context.Context, req protocol.SendPeerMessageRequest) (*protocol.PeerMessage, error) {
 	if strings.TrimSpace(req.Body) == "" {
 		return nil, errors.New("message body is required")
@@ -451,6 +456,8 @@ UPDATE peer_messages SET consumed_at = ?, consumed_by = ? WHERE id = ?`, formatT
 	return nil
 }
 
+// --- Worker Diagnostic Events (.vibe/logs/worker-events.json) ---
+
 const maxWorkerEventsPerWorker = 200
 
 func (s *Store) RecordWorkerEvent(ctx context.Context, workerID, kind, taskID, message string) (*protocol.WorkerEvent, error) {
@@ -515,6 +522,8 @@ func (s *Store) ListWorkerEvents(ctx context.Context, workerID string, limit int
 	}
 	return out, rows.Err()
 }
+
+// --- Persistent Shared Knowledge & Architectural Decisions (.vibe/knowledge) ---
 
 func (s *Store) PutKnowledge(ctx context.Context, req protocol.PutKnowledgeRequest) (*protocol.KnowledgeEntry, error) {
 	key := strings.TrimSpace(req.Key)
@@ -641,4 +650,104 @@ func (s *Store) DeleteKnowledge(ctx context.Context, key string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// --- Cross-Provider Conversation Transcripts (.vibe/transcripts) ---
+
+func (s *Store) AppendTranscript(ctx context.Context, taskID, provider, role, content string) error {
+	if taskID == "" || strings.TrimSpace(content) == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO task_transcripts (task_id, provider, role, content, created_at)
+VALUES (?, ?, ?, ?, ?)`, taskID, provider, role, content, formatTime(now))
+	return err
+}
+
+func (s *Store) ListTranscript(ctx context.Context, taskID string) ([]protocol.TranscriptEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, task_id, provider, role, content, created_at
+FROM task_transcripts WHERE task_id = ? ORDER BY id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.TranscriptEntry{}
+	for rows.Next() {
+		var e protocol.TranscriptEntry
+		var crS string
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.Provider, &e.Role, &e.Content, &crS); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = parseTime(crS)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// --- Event-Driven Workflow Rules ---
+
+func (s *Store) CreateWorkflowRule(ctx context.Context, rule protocol.WorkflowRule) (*protocol.WorkflowRule, error) {
+	if strings.TrimSpace(rule.EventType) == "" || strings.TrimSpace(rule.Action) == "" {
+		return nil, errors.New("event_type and action are required")
+	}
+	if strings.TrimSpace(rule.Name) == "" {
+		rule.Name = rule.EventType + "->" + rule.Action
+	}
+	tags := rule.TargetTags
+	if tags == nil {
+		tags = []string{}
+	}
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO workflow_rules (name, event_type, target_worker, target_tags, action, prompt_template, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		rule.Name, strings.ToUpper(strings.TrimSpace(rule.EventType)), rule.TargetWorker, mustJSON(tags), rule.Action, rule.PromptTemplate, formatTime(now))
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	rule.ID = id
+	rule.EventType = strings.ToUpper(strings.TrimSpace(rule.EventType))
+	rule.TargetTags = tags
+	rule.CreatedAt = now
+	return &rule, nil
+}
+
+func (s *Store) ListWorkflowRules(ctx context.Context, eventType string) ([]protocol.WorkflowRule, error) {
+	var rows *sql.Rows
+	var err error
+	if eventType != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, name, event_type, target_worker, target_tags, action, prompt_template, created_at
+FROM workflow_rules WHERE event_type = ? ORDER BY id ASC`, strings.ToUpper(strings.TrimSpace(eventType)))
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, name, event_type, target_worker, target_tags, action, prompt_template, created_at
+FROM workflow_rules ORDER BY id ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []protocol.WorkflowRule{}
+	for rows.Next() {
+		var r protocol.WorkflowRule
+		var tagsJSON, crS string
+		if err := rows.Scan(&r.ID, &r.Name, &r.EventType, &r.TargetWorker, &tagsJSON, &r.Action, &r.PromptTemplate, &crS); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(tagsJSON), &r.TargetTags)
+		r.CreatedAt = parseTime(crS)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteWorkflowRule(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM workflow_rules WHERE id = ?`, id)
+	return err
 }
