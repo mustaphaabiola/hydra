@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"strconv"
 	"time"
 )
 
@@ -91,4 +92,42 @@ WHERE task_id = ?`, reason, formatTime(now), taskID)
 	}))
 	updated, err := s.GetTask(ctx, taskID)
 	return true, updated, err
+}
+
+// RecordUsage increments token consumption (input/output) and spend for a task, worker, and global config.
+func (s *Store) RecordUsage(ctx context.Context, taskID, workerID string, costUSD float64, inputTokens, outputTokens int64) error {
+	if costUSD > 0 {
+		_ = s.RecordSpend(ctx, taskID, workerID, costUSD)
+	}
+	if inputTokens <= 0 && outputTokens <= 0 {
+		return nil
+	}
+	if taskID != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE tasks SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE task_id = ?`,
+			inputTokens, outputTokens, taskID)
+	}
+	if workerID != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE workers SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE worker_id = ?`,
+			inputTokens, outputTokens, workerID)
+	}
+	rc, _ := s.GetRuntimeConfig(ctx)
+	_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_config (key, value) VALUES ('input_tokens', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, strconv.FormatInt(rc.InputTokens+inputTokens, 10))
+	_, _ = s.db.ExecContext(ctx, `
+INSERT INTO kv_config (key, value) VALUES ('output_tokens', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, strconv.FormatInt(rc.OutputTokens+outputTokens, 10))
+	return nil
+}
+
+// RecordWorkerOutcome increments tasks_completed or tasks_failed on a worker for health scoring.
+func (s *Store) RecordWorkerOutcome(ctx context.Context, workerID string, succeeded bool) {
+	if workerID == "" {
+		return
+	}
+	if succeeded {
+		_, _ = s.db.ExecContext(ctx, `UPDATE workers SET tasks_completed = tasks_completed + 1 WHERE worker_id = ?`, workerID)
+	} else {
+		_, _ = s.db.ExecContext(ctx, `UPDATE workers SET tasks_failed = tasks_failed + 1 WHERE worker_id = ?`, workerID)
+	}
 }
