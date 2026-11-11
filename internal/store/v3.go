@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
+
+// --- Priority 1: Checkpoints & Bounded Auto-Retry ---
 
 // RecordCheckpoint persists a durable git checkpoint for a task and updates last_checkpoint_sha.
 func (s *Store) RecordCheckpoint(ctx context.Context, cp protocol.TaskCheckpoint) (*protocol.TaskCheckpoint, error) {
@@ -96,6 +99,8 @@ WHERE task_id = ?`, reason, formatTime(now), taskID)
 	updated, err := s.GetTask(ctx, taskID)
 	return true, updated, err
 }
+
+// --- Priority 7: Token Consumption, Worker Outcomes & Intelligent Routing ---
 
 // RecordUsage increments token consumption (input/output) and spend for a task, worker, and global config.
 func (s *Store) RecordUsage(ctx context.Context, taskID, workerID string, costUSD float64, inputTokens, outputTokens int64) error {
@@ -254,4 +259,96 @@ func (s *Store) RecommendWorkers(ctx context.Context, req protocol.RoutingRecomm
 		return recs[i].Score > recs[j].Score
 	})
 	return recs, nil
+}
+
+// --- Priority 5: Active File Collision Detection (Orbit-style) ---
+
+// DetectFileCollisions scans active file reservations and modified files of all in-flight tasks
+// to detect overlapping edits or reservation violations.
+func (s *Store) DetectFileCollisions(ctx context.Context) ([]protocol.FileCollision, error) {
+	reservations, err := s.ListFileReservations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := s.ListTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var active []protocol.Task
+	for _, t := range tasks {
+		if !t.State.IsTerminal() && len(t.ChangedFiles) > 0 {
+			active = append(active, t)
+		}
+	}
+
+	collisions := []protocol.FileCollision{}
+	seen := make(map[string]bool)
+	addCollision := func(c protocol.FileCollision) {
+		a, b := c.TaskA, c.TaskB
+		if a > b {
+			a, b = b, a
+		}
+		k := c.Kind + "|" + c.Path + "|" + a + "|" + b
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		collisions = append(collisions, c)
+	}
+
+	// 1. Check modified files of active tasks against another task's file reservations.
+	for _, t := range active {
+		for _, f := range t.ChangedFiles {
+			nf := normalizeResPath(f)
+			if nf == "" {
+				continue
+			}
+			for _, r := range reservations {
+				if r.TaskID != t.ID && pathsOverlap(nf, r.Path) {
+					addCollision(protocol.FileCollision{
+						Path:    nf,
+						Kind:    "reservation_overlap",
+						TaskA:   t.ID,
+						WorkerA: t.AssignedWorkerID,
+						TaskB:   r.TaskID,
+						WorkerB: r.WorkerID,
+						Detail:  fmt.Sprintf("task %s modified %q which overlaps reservation %q held by task %s (%s)", t.ID, nf, r.Path, r.TaskID, r.WorkerID),
+					})
+				}
+			}
+		}
+	}
+
+	// 2. Check overlapping modified files across pairs of active tasks targeting the same repo & base branch.
+	for i := 0; i < len(active); i++ {
+		for j := i + 1; j < len(active); j++ {
+			ti, tj := active[i], active[j]
+			if ti.Repo != tj.Repo || ti.BaseBranch != tj.BaseBranch {
+				continue
+			}
+			for _, fi := range ti.ChangedFiles {
+				nfi := normalizeResPath(fi)
+				if nfi == "" {
+					continue
+				}
+				for _, fj := range tj.ChangedFiles {
+					nfj := normalizeResPath(fj)
+					if nfj != "" && pathsOverlap(nfi, nfj) {
+						addCollision(protocol.FileCollision{
+							Path:    nfi,
+							Kind:    "concurrent_edit",
+							TaskA:   ti.ID,
+							WorkerA: ti.AssignedWorkerID,
+							TaskB:   tj.ID,
+							WorkerB: tj.AssignedWorkerID,
+							Detail:  fmt.Sprintf("tasks %s and %s both modified %q on %s (%s)", ti.ID, tj.ID, nfi, ti.Repo, ti.BaseBranch),
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return collisions, nil
 }
