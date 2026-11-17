@@ -115,6 +115,14 @@ type SteerAckDriver interface {
 // Factory constructs a Driver instance by CLI name ("codex", "claude", "agy", "generic").
 type Factory func(binary string, extraArgs []string) Driver
 
+// New creates a Driver for the requested CLI kind.
+func New(kind, binary string, extraArgs []string) Driver {
+	switch kind {
+	default:
+		return NewGenericDriver(binary, extraArgs)
+	}
+}
+
 // BuildPrompt formats the task prompt with stage-specific instructions (implement vs review).
 func BuildPrompt(tc TaskContext) string {
 	var prompt string
