@@ -82,3 +82,20 @@ func TestDetectAndResolveCLIs(t *testing.T) {
 		t.Fatalf("expected empty slice when no CLIs installed, got %v", got)
 	}
 }
+
+func TestParseReviewResultRejectsKeywordFallback(t *testing.T) {
+	for _, raw := range []string{
+		"This change is NOT APPROVED",
+		"APPROVED without structured json",
+		"LGTM!",
+	} {
+		rev := ParseReviewResult(raw)
+		if rev.Verdict != protocol.VerdictChangesRequested {
+			t.Fatalf("expected CHANGES_REQUESTED (fail-closed) for %q, got %s", raw, rev.Verdict)
+		}
+	}
+	ok := ParseReviewResult("```json\n{\"verdict\":\"APPROVED\",\"summary\":\"verified\"}\n```")
+	if ok.Verdict != protocol.VerdictApproved {
+		t.Fatalf("expected APPROVED for valid JSON verdict, got %+v", ok)
+	}
+}
