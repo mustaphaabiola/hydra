@@ -124,6 +124,53 @@ func TestDetectAndResolveCLIs(t *testing.T) {
 	}
 }
 
+func TestClaudeDriverCrashAndQuotaExitCleanly(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case 1: Claude exits non-zero with out-of-quota stderr and no stdout result event.
+	quotaScript := writeScript(t, dir, "fake-claude-quota", `#!/usr/bin/env python3
+import sys
+print("Error: credit balance is too low / out of quota", file=sys.stderr, flush=True)
+sys.exit(1)
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	drv := NewClaudeDriver(quotaScript, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "pantheon", Title: "Ping", Prompt: "Hi", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var gotCooldown bool
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalCooldown {
+			gotCooldown = true
+		}
+	}
+	if !gotCooldown {
+		t.Fatalf("expected clean COOLDOWN event on quota stderr exit")
+	}
+
+	// Case 2: Claude crashes with a generic auth error on stderr and no stdout result event.
+	crashScript := writeScript(t, dir, "fake-claude-crash", `#!/usr/bin/env python3
+import sys
+print("Error: not logged in; please run claude login", file=sys.stderr, flush=True)
+sys.exit(1)
+`)
+	drv2 := NewClaudeDriver(crashScript, nil)
+	if err := drv2.Start(ctx, TaskContext{TaskID: "apollo", Title: "Ping", Prompt: "Hi", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var gotErr Event
+	for ev := range drv2.Events() {
+		if ev.Err != nil {
+			gotErr = ev
+		}
+	}
+	if gotErr.Err == nil || !strings.Contains(gotErr.Message, "not logged in") {
+		t.Fatalf("expected clean error event with stderr message, got %+v", gotErr)
+	}
+}
+
 func TestParseReviewResultRejectsKeywordFallback(t *testing.T) {
 	for _, raw := range []string{
 		"This change is NOT APPROVED",
