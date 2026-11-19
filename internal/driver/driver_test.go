@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"os"
 	"path/filepath"
@@ -16,6 +17,46 @@ func writeScript(t *testing.T, dir, name, body string) string {
 		t.Fatalf("write script: %v", err)
 	}
 	return p
+}
+
+func TestClaudeDriverReviewAndSteer(t *testing.T) {
+	dir := t.TempDir()
+	script := writeScript(t, dir, "fake-claude", `#!/usr/bin/env python3
+import json, sys
+
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "cl_sess_9"}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    content = msg["message"]["content"]
+    if "extra check" in content:
+        bt = chr(96) * 3
+        res = f'Review done.\n{bt}json\n{{"verdict":"APPROVED","summary":"Looks clean and tested"}}\n{bt}'
+        print(json.dumps({"type": "result", "subtype": "success", "session_id": "cl_sess_9", "result": res}), flush=True)
+        break
+    else:
+        print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "inspecting diff..."}]}}), flush=True)
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	drv := NewClaudeDriver(script, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t2", Title: "Review PR", Prompt: "Review it", StageKind: protocol.StageReview, Branch: "agent/c1/t2", BaseBranch: "main"}, dir); err != nil {
+		t.Fatalf("claude start: %v", err)
+	}
+	if err := drv.Steer(ctx, "please do extra check on auth"); err != nil {
+		t.Fatalf("claude steer: %v", err)
+	}
+
+	var got Event
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			got = ev
+		}
+	}
+	if got.Review == nil || got.Review.Verdict != protocol.VerdictApproved || got.SessionID != "cl_sess_9" {
+		t.Fatalf("expected APPROVED review with session cl_sess_9, got %+v", got)
+	}
 }
 
 func TestSignalDetection(t *testing.T) {
