@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"io"
 	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 // CodexDriver wraps `codex app-server --stdio` over JSON-RPC stdio (FR-10).
@@ -72,6 +73,194 @@ func NewCodexDriver(binary string, extraArgs []string) *CodexDriver {
 }
 
 func (d *CodexDriver) Events() <-chan Event { return d.events }
+
+func (d *CodexDriver) spawn(ctx context.Context, workspacePath string) error {
+	args := append([]string{"app-server", "--stdio"}, d.extraArgs...)
+	cmd := exec.CommandContext(ctx, d.binary, args...)
+	cmd.Dir = workspacePath
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start codex app-server: %w", err)
+	}
+
+	d.mu.Lock()
+	d.cmd = cmd
+	d.stdin = stdin
+	d.workspace = workspacePath
+	d.mu.Unlock()
+
+	go d.readStderr(stderr)
+	go d.readStdout(stdout)
+
+	// Handshake: initialize -> initialized notification.
+	_, err = d.call(ctx, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "hydra-worker", "version": "1.0.0"},
+	})
+	if err != nil {
+		return fmt.Errorf("codex initialize: %w", err)
+	}
+	_ = d.notify("initialized", map[string]any{})
+	return nil
+}
+
+func (d *CodexDriver) Start(ctx context.Context, taskCtx TaskContext, workspacePath string) error {
+	d.stageKind = taskCtx.StageKind
+	if err := d.spawn(ctx, workspacePath); err != nil {
+		return err
+	}
+
+	var threadID string
+	if taskCtx.SessionID != "" {
+		if res, err := d.call(ctx, "thread/resume", map[string]any{
+			"threadId":       taskCtx.SessionID,
+			"cwd":            workspacePath,
+			"approvalPolicy": "never",
+		}); err == nil {
+			threadID = extractID(res, "threadId", "thread")
+		}
+	}
+	if threadID == "" {
+		res, err := d.call(ctx, "thread/start", map[string]any{
+			"cwd":            workspacePath,
+			"approvalPolicy": "never",
+		})
+		if err != nil {
+			return fmt.Errorf("codex thread/start: %w", err)
+		}
+		threadID = extractID(res, "threadId", "thread")
+		if threadID == "" {
+			threadID = taskCtx.TaskID
+		}
+	}
+
+	d.mu.Lock()
+	d.threadID = threadID
+	d.mu.Unlock()
+
+	prompt := BuildPrompt(taskCtx)
+	res, err := d.call(ctx, "turn/start", map[string]any{
+		"threadId": threadID,
+		"input":    []map[string]any{{"type": "text", "text": prompt}},
+	})
+	if err != nil {
+		if isCD, until := DetectCooldown(err.Error()); isCD {
+			d.emit(Event{Signal: protocol.SignalCooldown, Message: err.Error(), RetryAfter: until, Done: true})
+		}
+		return fmt.Errorf("codex turn/start: %w", err)
+	}
+	if tid := extractID(res, "turnId", "turn"); tid != "" {
+		d.mu.Lock()
+		d.turnID = tid
+		d.mu.Unlock()
+	}
+
+	d.emit(Event{Signal: protocol.SignalWorking, SessionID: threadID, Message: "codex turn started"})
+	return nil
+}
+
+func (d *CodexDriver) Steer(ctx context.Context, message string) error {
+	d.mu.Lock()
+	threadID := d.threadID
+	turnID := d.turnID
+	d.mu.Unlock()
+	if threadID == "" {
+		return errors.New("codex driver not started")
+	}
+
+	params := map[string]any{
+		"threadId": threadID,
+		"input":    []map[string]any{{"type": "text", "text": message}},
+	}
+	if turnID != "" {
+		params["expectedTurnId"] = turnID
+	}
+	_, err := d.call(ctx, "turn/steer", params)
+	if err != nil {
+		// Fallback: if turn already finished, start a follow-up turn on the same thread.
+		res, err2 := d.call(ctx, "turn/start", map[string]any{
+			"threadId": threadID,
+			"input":    []map[string]any{{"type": "text", "text": message}},
+		})
+		if err2 != nil {
+			return fmt.Errorf("codex steer (%v) and fallback turn/start (%v)", err, err2)
+		}
+		if tid := extractID(res, "turnId", "turn"); tid != "" {
+			d.mu.Lock()
+			d.turnID = tid
+			d.mu.Unlock()
+		}
+	}
+	return nil
+}
+
+// SteerAcknowledgedSynchronously reports that CodexDriver.Steer waits for the turn/steer or turn/start JSON-RPC response.
+func (d *CodexDriver) SteerAcknowledgedSynchronously() bool { return true }
+
+func (d *CodexDriver) Interrupt(ctx context.Context) error {
+	d.mu.Lock()
+	threadID := d.threadID
+	turnID := d.turnID
+	cmd := d.cmd
+	d.mu.Unlock()
+
+	if threadID != "" {
+		params := map[string]any{"threadId": threadID}
+		if turnID != "" {
+			params["turnId"] = turnID
+		}
+		_, _ = d.call(ctx, "turn/interrupt", params)
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	return nil
+}
+
+func (d *CodexDriver) Resume(ctx context.Context, sessionID string) error {
+	d.mu.Lock()
+	ws := d.workspace
+	cmd := d.cmd
+	d.mu.Unlock()
+	if cmd == nil {
+		if err := d.spawn(ctx, ws); err != nil {
+			return err
+		}
+	}
+	res, err := d.call(ctx, "thread/resume", map[string]any{
+		"threadId":       sessionID,
+		"cwd":            ws,
+		"approvalPolicy": "never",
+	})
+	if err != nil {
+		return err
+	}
+	if tid := extractID(res, "threadId", "thread"); tid != "" {
+		sessionID = tid
+	}
+	d.mu.Lock()
+	d.threadID = sessionID
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *CodexDriver) Wait() error {
+	<-d.done
+	d.waitMu.Lock()
+	defer d.waitMu.Unlock()
+	return d.waitErr
+}
 
 func (d *CodexDriver) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := d.reqID.Add(1)

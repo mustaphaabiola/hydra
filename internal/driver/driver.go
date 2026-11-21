@@ -118,6 +118,11 @@ type Factory func(binary string, extraArgs []string) Driver
 // New creates a Driver for the requested CLI kind.
 func New(kind, binary string, extraArgs []string) Driver {
 	switch kind {
+	case "codex":
+		if binary == "" {
+			binary = "codex"
+		}
+		return NewCodexDriver(binary, extraArgs)
 	case "claude":
 		if binary == "" {
 			binary = "claude"
