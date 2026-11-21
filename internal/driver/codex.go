@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,295 @@ func (d *CodexDriver) writeJSON(v any) error {
 	defer d.writeMu.Unlock()
 	_, err = stdin.Write(append(b, '\n'))
 	return err
+}
+
+func (d *CodexDriver) readStderr(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		d.mu.Lock()
+		if d.stderrBuf.Len() < 4096 {
+			if d.stderrBuf.Len() > 0 {
+				d.stderrBuf.WriteByte('\n')
+			}
+			d.stderrBuf.WriteString(line)
+		}
+		d.mu.Unlock()
+		if isCD, until := DetectCooldown(line); isCD {
+			d.emit(Event{Signal: protocol.SignalCooldown, Message: line, RetryAfter: until})
+		}
+	}
+}
+
+func (d *CodexDriver) readStdout(r io.Reader) {
+	defer func() {
+		d.mu.Lock()
+		cmd := d.cmd
+		d.mu.Unlock()
+		if cmd != nil {
+			err := cmd.Wait()
+			if err != nil {
+				d.mu.Lock()
+				stderrTail := strings.TrimSpace(d.stderrBuf.String())
+				d.mu.Unlock()
+				if stderrTail != "" {
+					err = fmt.Errorf("%w: %s", err, stderrTail)
+				}
+			}
+			d.waitMu.Lock()
+			d.waitErr = err
+			d.waitMu.Unlock()
+		}
+		d.closeEvents()
+		close(d.done)
+	}()
+
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
+		if hasID && msg.Method == "" {
+			var id int64
+			if err := json.Unmarshal(msg.ID, &id); err == nil {
+				d.pendMu.Lock()
+				ch := d.pending[id]
+				d.pendMu.Unlock()
+				if ch != nil {
+					ch <- msg
+				}
+			}
+			continue
+		}
+		if hasID && msg.Method != "" {
+			d.handleServerRequest(msg)
+			continue
+		}
+		d.handleNotification(msg)
+	}
+}
+
+// handleServerRequest replies to server-initiated JSON-RPC requests (such as
+// command/file approval prompts) so headless workers never deadlock waiting on stdin.
+func (d *CodexDriver) handleServerRequest(msg rpcMessage) {
+	switch msg.Method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		res, _ := json.Marshal(map[string]any{"decision": "accept"})
+		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
+	case "execCommandApproval", "applyPatchApproval":
+		res, _ := json.Marshal(map[string]any{"decision": "approved"})
+		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
+	case "item/permissions/requestApproval":
+		var p struct {
+			Permissions json.RawMessage `json:"permissions"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		perms := p.Permissions
+		if len(perms) == 0 || string(perms) == "null" {
+			perms = json.RawMessage(`{}`)
+		}
+		res, _ := json.Marshal(map[string]any{"permissions": perms, "scope": "turn"})
+		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
+	default:
+		d.emit(Event{Signal: protocol.SignalWorking, SessionID: d.threadID, Message: "unhandled server request: " + msg.Method})
+		_ = d.writeJSON(rpcMessage{
+			ID: msg.ID,
+			Error: &rpcError{
+				Code:    -32601,
+				Message: "unsupported server request: " + msg.Method,
+			},
+		})
+	}
+}
+
+func (d *CodexDriver) handleNotification(msg rpcMessage) {
+	switch msg.Method {
+	case "turn/started":
+		if tid := extractID(msg.Params, "turnId", "turn"); tid != "" {
+			d.mu.Lock()
+			d.turnID = tid
+			d.mu.Unlock()
+		}
+		d.emit(Event{Signal: protocol.SignalWorking, SessionID: d.threadID, Message: "turn started"})
+
+	case "item/agentMessage/delta", "item/delta":
+		var p struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+			Text   string `json:"text"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		chunk := p.Delta + p.Text
+		if chunk != "" {
+			d.mu.Lock()
+			d.outputBuf.WriteString(chunk)
+			d.sawDelta = true
+			if p.ItemID != "" {
+				d.streamedItemIDs[p.ItemID] = true
+			}
+			d.mu.Unlock()
+		}
+		d.emit(Event{Signal: protocol.SignalWorking, SessionID: d.threadID, Message: msg.Method})
+
+	case "item/completed":
+		var p struct {
+			Text string `json:"text"`
+			Item struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"item"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		// Only capture assistant messages (or legacy payloads without item.type),
+		// and skip items whose text was already streamed via delta notifications.
+		if p.Item.Type == "" || p.Item.Type == "agentMessage" {
+			chunk := p.Text + p.Item.Text
+			if chunk != "" {
+				d.mu.Lock()
+				alreadyStreamed := false
+				if p.Item.ID != "" {
+					alreadyStreamed = d.streamedItemIDs[p.Item.ID]
+					d.streamedItemIDs[p.Item.ID] = true
+				} else {
+					alreadyStreamed = d.sawDelta
+				}
+				if !alreadyStreamed {
+					d.outputBuf.WriteString(chunk)
+				}
+				d.mu.Unlock()
+			}
+		}
+		d.emit(Event{Signal: protocol.SignalWorking, SessionID: d.threadID, Message: msg.Method})
+
+	case "thread/tokenUsage/updated":
+		var p struct {
+			TokenUsage struct {
+				Total struct {
+					InputTokens  int64 `json:"inputTokens"`
+					OutputTokens int64 `json:"outputTokens"`
+				} `json:"total"`
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"tokenUsage"`
+		}
+		if json.Unmarshal(msg.Params, &p) == nil {
+			inTok := p.TokenUsage.Total.InputTokens
+			if inTok == 0 {
+				inTok = p.TokenUsage.InputTokens
+			}
+			outTok := p.TokenUsage.Total.OutputTokens
+			if outTok == 0 {
+				outTok = p.TokenUsage.OutputTokens
+			}
+			if inTok > 0 || outTok > 0 {
+				d.mu.Lock()
+				if inTok > d.inputTokens {
+					d.inputTokens = inTok
+				}
+				if outTok > d.outputTokens {
+					d.outputTokens = outTok
+				}
+				d.mu.Unlock()
+			}
+		}
+
+	case "turn/completed":
+		d.mu.Lock()
+		summary := strings.TrimSpace(d.outputBuf.String())
+		d.turnID = ""
+		stdin := d.stdin
+		accIn := d.inputTokens
+		accOut := d.outputTokens
+		d.mu.Unlock()
+
+		// Official Codex app-server nests status & error under params.turn; also accept flat fields.
+		var p struct {
+			Status string          `json:"status"`
+			Error  json.RawMessage `json:"error"`
+			Turn   *struct {
+				Status string          `json:"status"`
+				Error  json.RawMessage `json:"error"`
+			} `json:"turn"`
+			Usage *struct {
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+				PromptTokens int64 `json:"prompt_tokens"`
+				CompTokens   int64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+
+		status := strings.ToLower(strings.TrimSpace(p.Status))
+		rawErr := p.Error
+		if p.Turn != nil {
+			if s := strings.ToLower(strings.TrimSpace(p.Turn.Status)); s != "" {
+				status = s
+			}
+			if len(p.Turn.Error) > 0 && string(p.Turn.Error) != "null" {
+				rawErr = p.Turn.Error
+			}
+		}
+
+		errMsg := extractErrorMessage(rawErr)
+		if errMsg != "" || status == "failed" || status == "interrupted" || status == "error" || status == "cancelled" {
+			if errMsg == "" {
+				errMsg = "codex turn ended with status: " + status
+			}
+			if isCD, until := DetectCooldown(errMsg); isCD {
+				d.emit(Event{Signal: protocol.SignalCooldown, SessionID: d.threadID, Message: errMsg, RetryAfter: until, Done: true})
+			} else {
+				d.emit(Event{Signal: protocol.SignalWorking, SessionID: d.threadID, Message: errMsg, Err: errors.New(errMsg), Done: true})
+			}
+			if stdin != nil {
+				_ = stdin.Close()
+			}
+			return
+		}
+		if DetectNeedsInput(summary) {
+			d.emit(Event{Signal: protocol.SignalNeedsInput, SessionID: d.threadID, Message: summary})
+			return
+		}
+
+		inTok, outTok := accIn, accOut
+		if p.Usage != nil {
+			if p.Usage.InputTokens > 0 {
+				inTok = p.Usage.InputTokens
+			} else if p.Usage.PromptTokens > 0 {
+				inTok = p.Usage.PromptTokens
+			}
+			if p.Usage.OutputTokens > 0 {
+				outTok = p.Usage.OutputTokens
+			} else if p.Usage.CompTokens > 0 {
+				outTok = p.Usage.CompTokens
+			}
+		}
+		costUSD := EstimateTokenCostUSD("codex", inTok, outTok)
+		ev := Event{
+			Signal:       protocol.SignalSubmitted,
+			SessionID:    d.threadID,
+			CostUSD:      costUSD,
+			InputTokens:  inTok,
+			OutputTokens: outTok,
+			Message:      summary,
+			Done:         true,
+		}
+		if d.stageKind == protocol.StageReview {
+			ev.Review = ParseReviewResult(summary)
+		}
+		d.emit(ev)
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+	}
 }
 
 func (d *CodexDriver) emit(ev Event) {
