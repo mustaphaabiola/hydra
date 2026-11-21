@@ -19,6 +19,61 @@ func writeScript(t *testing.T, dir, name, body string) string {
 	return p
 }
 
+func TestCodexDriverMidTurnSteer(t *testing.T) {
+	dir := t.TempDir()
+	// Fake `codex app-server --stdio` speaking JSON-RPC 2.0 over stdin/stdout.
+	script := writeScript(t, dir, "fake-codex", `#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {"serverInfo": {"name": "fake-codex"}}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id": mid, "result": {"threadId": "thr_123"}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turnId": "turn_1"}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": "working on feature..."}}), flush=True)
+    elif method == "turn/steer":
+        steer_text = msg["params"]["input"][0]["text"]
+        print(json.dumps({"id": mid, "result": {"ok": True}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": " applied steer: " + steer_text}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"status": "completed"}}), flush=True)
+        break
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	drv := NewCodexDriver(script, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t1", Title: "Demo", Prompt: "Build it", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("codex start: %v", err)
+	}
+
+	// Send mid-turn steer via turn/steer (FR-10, NFR-02).
+	if err := drv.Steer(ctx, "add unit tests"); err != nil {
+		t.Fatalf("codex steer: %v", err)
+	}
+
+	var gotSubmitted Event
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			gotSubmitted = ev
+		}
+	}
+	if gotSubmitted.Signal != protocol.SignalSubmitted {
+		t.Fatalf("expected SUBMITTED event")
+	}
+	if gotSubmitted.SessionID != "thr_123" || !strings.Contains(gotSubmitted.Message, "add unit tests") {
+		t.Fatalf("unexpected submitted event: %+v", gotSubmitted)
+	}
+}
+
 func TestClaudeDriverReviewAndSteer(t *testing.T) {
 	dir := t.TempDir()
 	script := writeScript(t, dir, "fake-claude", `#!/usr/bin/env python3
