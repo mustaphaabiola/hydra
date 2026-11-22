@@ -317,3 +317,82 @@ func TestParseReviewResultRejectsKeywordFallback(t *testing.T) {
 		t.Fatalf("expected APPROVED for valid JSON verdict, got %+v", ok)
 	}
 }
+
+func TestCodexDriverApprovalPolicyAndServerRequests(t *testing.T) {
+	dir := t.TempDir()
+	script := writeScript(t, dir, "fake-codex-approval", `#!/usr/bin/env python3
+import json, sys
+
+def read_msg():
+    for line in sys.stdin:
+        line = line.strip()
+        if line:
+            return json.loads(line)
+    return None
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "thread/start":
+        if msg.get("params", {}).get("approvalPolicy") != "never":
+            print(json.dumps({"id": mid, "error": {"code": -1, "message": "missing approvalPolicy=never"}}), flush=True)
+            sys.exit(1)
+        print(json.dumps({"id": mid, "result": {"threadId": "thr_app"}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turnId": "turn_app"}}), flush=True)
+
+        # 1. v2 command approval (integer server request ID)
+        print(json.dumps({"id": 901, "method": "item/commandExecution/requestApproval", "params": {"command": "hostname"}}), flush=True)
+        r1 = read_msg()
+        assert r1["id"] == 901 and r1["result"]["decision"] == "accept", f"bad r1: {r1}"
+
+        # 2. v2 fileChange approval (string server request ID)
+        print(json.dumps({"id": "req-fc-1", "method": "item/fileChange/requestApproval", "params": {}}), flush=True)
+        r2 = read_msg()
+        assert r2["id"] == "req-fc-1" and r2["result"]["decision"] == "accept", f"bad r2: {r2}"
+
+        # 3. legacy v1 execCommandApproval
+        print(json.dumps({"id": 902, "method": "execCommandApproval", "params": {}}), flush=True)
+        r3 = read_msg()
+        assert r3["id"] == 902 and r3["result"]["decision"] == "approved", f"bad r3: {r3}"
+
+        # 4. v2 permissions request approval
+        print(json.dumps({"id": 904, "method": "item/permissions/requestApproval", "params": {"permissions": {"network": True}}}), flush=True)
+        r_perm = read_msg()
+        assert r_perm["id"] == 904 and r_perm["result"]["permissions"] == {"network": True} and r_perm["result"]["scope"] == "turn", f"bad r_perm: {r_perm}"
+
+        # 5. unknown server request must receive a JSON-RPC error instead of deadlocking
+        print(json.dumps({"id": 903, "method": "custom/unsupported", "params": {}}), flush=True)
+        r4 = read_msg()
+        assert r4["id"] == 903 and r4["error"]["code"] == -32601, f"bad r4: {r4}"
+
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "approved ok"}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn_app", "status": "completed"}}}), flush=True)
+        break
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	drv := NewCodexDriver(script, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t-app", Title: "Approve", Prompt: "Run cmd", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var got Event
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			got = ev
+		}
+		if ev.Err != nil {
+			t.Fatalf("unexpected error event: %v", ev.Err)
+		}
+	}
+	if got.Signal != protocol.SignalSubmitted || got.Message != "approved ok" {
+		t.Fatalf("expected submitted 'approved ok', got %+v", got)
+	}
+}
