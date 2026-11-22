@@ -226,6 +226,81 @@ sys.exit(1)
 	}
 }
 
+func TestCodexDriverNestedTurnFailureAndTokenUsage(t *testing.T) {
+	dir := t.TempDir()
+	// 1. Nested turn.status="failed" with turn.error object must emit Err, NEVER SignalSubmitted.
+	failScript := writeScript(t, dir, "fake-codex-fail", `#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id": mid, "result": {"threadId": "thr_fail"}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turnId": "turn_1"}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "failed", "error": {"message": "sandbox execution error"}}}}), flush=True)
+        break
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	drv := NewCodexDriver(failScript, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t-fail", Title: "Fail", Prompt: "Run", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var sawSubmitted bool
+	var sawErr error
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			sawSubmitted = true
+		}
+		if ev.Err != nil {
+			sawErr = ev.Err
+		}
+	}
+	if sawSubmitted || sawErr == nil || !strings.Contains(sawErr.Error(), "sandbox execution error") {
+		t.Fatalf("codex failed turn misreported: sawSubmitted=%v sawErr=%v", sawSubmitted, sawErr)
+	}
+
+	// 2. thread/tokenUsage/updated accumulates tokens & reports CostUSD on turn/completed.
+	usageScript := writeScript(t, dir, "fake-codex-usage", `#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id": mid, "result": {"threadId": "thr_u"}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turnId": "turn_u"}}), flush=True)
+        print(json.dumps({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {"inputTokens": 50000, "outputTokens": 10000}}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn_u", "status": "completed"}}}), flush=True)
+        break
+`)
+	drv2 := NewCodexDriver(usageScript, nil)
+	if err := drv2.Start(ctx, TaskContext{TaskID: "t-u", Title: "Usage", Prompt: "Run", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start usage: %v", err)
+	}
+	var sub Event
+	for ev := range drv2.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			sub = ev
+		}
+	}
+	if sub.InputTokens != 50000 || sub.OutputTokens != 10000 || sub.CostUSD <= 0 {
+		t.Fatalf("expected codex token usage & cost reported, got %+v", sub)
+	}
+}
+
 func TestParseReviewResultRejectsKeywordFallback(t *testing.T) {
 	for _, raw := range []string{
 		"This change is NOT APPROVED",
