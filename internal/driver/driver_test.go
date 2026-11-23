@@ -396,3 +396,51 @@ while True:
 		t.Fatalf("expected submitted 'approved ok', got %+v", got)
 	}
 }
+
+func TestCodexDriverDeduplicatesItemCompletedAndIgnoresNonAgentItems(t *testing.T) {
+	dir := t.TempDir()
+	script := writeScript(t, dir, "fake-codex-dedup", `#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id": mid, "result": {"threadId": "thr_dedup"}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turnId": "turn_dedup"}}), flush=True)
+        # Stream deltas for msg_1, then send item/completed with the full text.
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "msg_1", "delta": "hello "}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "msg_1", "delta": "from m1-codex."}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "msg_1", "type": "agentMessage", "text": "hello from m1-codex."}}}), flush=True)
+        # Non-agentMessage item with a text field must be ignored.
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "plan_1", "type": "plan", "text": "secret plan"}}}), flush=True)
+        # Unstreamed agentMessage item must still be captured.
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "msg_2", "type": "agentMessage", "text": " done."}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn_dedup", "status": "completed"}}}), flush=True)
+        break
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	drv := NewCodexDriver(script, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t-dedup", Title: "Dedup", Prompt: "Hi", StageKind: protocol.StageImplement}, dir); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var got Event
+	for ev := range drv.Events() {
+		if ev.Signal == protocol.SignalSubmitted {
+			got = ev
+		}
+	}
+	if got.Message != "hello from m1-codex. done." {
+		t.Fatalf("unexpected message: %q, want %q", got.Message, "hello from m1-codex. done.")
+	}
+}
