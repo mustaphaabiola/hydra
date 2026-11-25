@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
 	"sync"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 // AgyDriver wraps `agy --input-format stream-json --output-format stream-json` (FR-10).
@@ -45,6 +47,56 @@ func NewAgyDriver(binary string, extraArgs []string) *AgyDriver {
 
 func (d *AgyDriver) Events() <-chan Event { return d.events }
 
+func (d *AgyDriver) Start(ctx context.Context, taskCtx TaskContext, workspacePath string) error {
+	d.stageKind = taskCtx.StageKind
+	d.workspace = workspacePath
+
+	args := []string{"--input-format", "stream-json", "--output-format", "stream-json"}
+	if taskCtx.Model != "" {
+		args = append(args, "--model", taskCtx.Model)
+	}
+	if taskCtx.SessionID != "" {
+		args = append(args, "--conversation", taskCtx.SessionID)
+	}
+	args = append(args, d.extraArgs...)
+
+	if err := d.spawn(ctx, workspacePath, args); err != nil {
+		return err
+	}
+	return d.sendUserMessage(BuildPrompt(taskCtx))
+}
+
+func (d *AgyDriver) spawn(ctx context.Context, workspacePath string, args []string) error {
+	cmd := exec.CommandContext(ctx, d.binary, args...)
+	cmd.Dir = workspacePath
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start agy: %w", err)
+	}
+
+	d.mu.Lock()
+	d.cmd = cmd
+	d.stdin = stdin
+	d.stderrDone = make(chan struct{})
+	d.mu.Unlock()
+
+	go d.readStderr(stderr)
+	go d.readStdout(stdout)
+	return nil
+}
+
 func (d *AgyDriver) sendUserMessage(text string) error {
 	d.mu.Lock()
 	stdin := d.stdin
@@ -79,6 +131,15 @@ func (d *AgyDriver) Interrupt(_ context.Context) error {
 		return cmd.Process.Kill()
 	}
 	return nil
+}
+
+func (d *AgyDriver) Resume(ctx context.Context, sessionID string) error {
+	d.mu.Lock()
+	ws := d.workspace
+	d.mu.Unlock()
+	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--conversation", sessionID}
+	args = append(args, d.extraArgs...)
+	return d.spawn(ctx, ws, args)
 }
 
 func (d *AgyDriver) Wait() error {

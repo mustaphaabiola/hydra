@@ -2,10 +2,11 @@ package driver
 
 import (
 	"context"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 // KnownCLIs lists the built-in agent CLI drivers in detection order.
@@ -128,6 +129,11 @@ func New(kind, binary string, extraArgs []string) Driver {
 			binary = "claude"
 		}
 		return NewClaudeDriver(binary, extraArgs)
+	case "agy":
+		if binary == "" {
+			binary = "agy"
+		}
+		return NewAgyDriver(binary, extraArgs)
 	default:
 		return NewGenericDriver(binary, extraArgs)
 	}
