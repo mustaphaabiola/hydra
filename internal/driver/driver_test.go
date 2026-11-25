@@ -2,12 +2,13 @@ package driver
 
 import (
 	"context"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 func writeScript(t *testing.T, dir, name, body string) string {
@@ -176,6 +177,77 @@ func TestDetectAndResolveCLIs(t *testing.T) {
 	none := fakeLookPath(map[string]bool{})
 	if got := ResolveCLIs("auto", none); len(got) != 0 {
 		t.Fatalf("expected empty slice when no CLIs installed, got %v", got)
+	}
+}
+
+func TestAgyDriverStreamJSONProtocol(t *testing.T) {
+	dir := t.TempDir()
+	// Fake `agy --input-format stream-json --output-format stream-json` strictly enforcing
+	// the official Google Antigravity CLI stream-json input/output schema.
+	script := writeScript(t, dir, "fake-agy", `#!/usr/bin/env python3
+import json, sys
+
+conv_id = "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f"
+print(json.dumps({"event": "init", "conversation_id": conv_id, "init": {"cwd": ".", "tools": ["run_command"], "permission_mode": "request-review"}}), flush=True)
+
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    # Official protocol requires "event": "user" (not "type")
+    if msg.get("event") != "user" or "message" not in msg or "content" not in msg["message"]:
+        print(json.dumps({"event": "result", "result": {"conversation_id": conv_id, "status": "ERROR", "response": "", "error": "missing event field"}}), flush=True)
+        sys.exit(1)
+    turn += 1
+    content = msg["message"]["content"]
+    if turn == 1:
+        print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "run_command"}}), flush=True)
+        print(json.dumps({"event": "result", "result": {"conversation_id": conv_id, "status": "WAITING", "response": "Should I also update docs?", "num_turns": 1}}), flush=True)
+    else:
+        bt = chr(96) * 3
+        resp = f'Reviewed with steer ({content}).\n{bt}json\n{{"verdict":"APPROVED","summary":"Clean diff"}}\n{bt}'
+        print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": resp}}), flush=True)
+        print(json.dumps({"event": "result", "result": {"conversation_id": conv_id, "status": "SUCCESS", "response": resp, "num_turns": 2}}), flush=True)
+        break
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	drv := NewAgyDriver(script, nil)
+	if err := drv.Start(ctx, TaskContext{TaskID: "t-agy", Title: "Review PR", Prompt: "Review it", StageKind: protocol.StageReview, Branch: "agent/a1/t-agy", BaseBranch: "main"}, dir); err != nil {
+		t.Fatalf("agy start: %v", err)
+	}
+
+	var gotNeedsInput, gotSubmitted Event
+	for ev := range drv.Events() {
+		switch ev.Signal {
+		case protocol.SignalNeedsInput:
+			gotNeedsInput = ev
+			if err := drv.Steer(ctx, "yes, update docs too"); err != nil {
+				t.Fatalf("agy steer: %v", err)
+			}
+		case protocol.SignalSubmitted:
+			gotSubmitted = ev
+		}
+	}
+
+	if gotNeedsInput.Signal != protocol.SignalNeedsInput {
+		t.Fatalf("expected NEEDS_INPUT on WAITING status")
+	}
+	if gotSubmitted.Signal != protocol.SignalSubmitted {
+		t.Fatalf("expected SUBMITTED event")
+	}
+	if gotSubmitted.SessionID != "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f" {
+		t.Fatalf("unexpected conversation_id: %q", gotSubmitted.SessionID)
+	}
+	if gotSubmitted.Review == nil || gotSubmitted.Review.Verdict != protocol.VerdictApproved {
+		t.Fatalf("expected APPROVED review, got %+v", gotSubmitted.Review)
+	}
+	if !strings.Contains(gotSubmitted.Message, "yes, update docs too") {
+		t.Fatalf("expected steer text in result message, got %q", gotSubmitted.Message)
 	}
 }
 
