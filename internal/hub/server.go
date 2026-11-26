@@ -3,6 +3,8 @@ package hub
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/gorilla/websocket"
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
 	"github.com/mustaphaabiola/hydra/internal/github"
@@ -84,6 +86,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.Handle("/ws", s.requireAuth(http.HandlerFunc(s.handleWS)))
+	mux.Handle("/api/v1/workers", s.requireAuth(http.HandlerFunc(s.handleWorkers)))
+	mux.Handle("/api/v1/workers/register", s.requireAuth(http.HandlerFunc(s.handleRegisterWorker)))
+	mux.Handle("/api/v1/workers/heartbeat", s.requireAuth(http.HandlerFunc(s.handleHeartbeat)))
 	return mux
 }
 
@@ -188,6 +193,79 @@ func (s *Server) pushToWorker(workerID string, msgType protocol.WSMessageType, p
 		return false
 	}
 	return true
+}
+
+func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	workers, err := s.store.ListWorkers(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workers": workers})
+}
+
+func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.RegisterWorkerRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	worker, err := s.store.RegisterWorker(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Agent discovery presence announcement into .vibe peer feed.
+	_, _ = s.store.SendPeerMessage(r.Context(), protocol.SendPeerMessageRequest{
+		From:   worker.ID,
+		Source: "hub",
+		To:     "*",
+		Topic:  "presence",
+		Body:   fmt.Sprintf("hi im here (host=%s clis=%s tags=%s)", worker.Hostname, strings.Join(worker.SupportedCLIs, ","), strings.Join(worker.Tags, ",")),
+	})
+	writeJSON(w, http.StatusOK, worker)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.HeartbeatRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	leaseExp, cancelTask, err := s.store.Heartbeat(r.Context(), req.WorkerID, req.TaskID, s.cfg.LeaseDuration)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	var pending []protocol.SteerMessage
+	if req.TaskID != "" {
+		pending, _ = s.store.GetPendingSteers(r.Context(), req.TaskID)
+		for _, sm := range pending {
+			_ = s.store.MarkSteerDelivered(r.Context(), sm.ID)
+		}
+	}
+	writeJSON(w, http.StatusOK, protocol.HeartbeatResponse{
+		OK:             true,
+		LeaseExpiresAt: leaseExp,
+		PendingSteers:  pending,
+		CancelTask:     cancelTask,
+	})
 }
 
 func nonEmpty(v, fallback string) string {
