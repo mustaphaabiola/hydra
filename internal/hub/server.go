@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/workers", s.requireAuth(http.HandlerFunc(s.handleWorkers)))
 	mux.Handle("/api/v1/workers/register", s.requireAuth(http.HandlerFunc(s.handleRegisterWorker)))
 	mux.Handle("/api/v1/workers/heartbeat", s.requireAuth(http.HandlerFunc(s.handleHeartbeat)))
+	mux.Handle("/api/v1/workers/", s.requireAuth(http.HandlerFunc(s.handleWorkerSubroutes)))
 	return mux
 }
 
@@ -232,6 +233,67 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		Body:   fmt.Sprintf("hi im here (host=%s clis=%s tags=%s)", worker.Hostname, strings.Join(worker.SupportedCLIs, ","), strings.Join(worker.Tags, ",")),
 	})
 	writeJSON(w, http.StatusOK, worker)
+}
+
+func (s *Server) handleWorkerSubroutes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/workers/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown worker route"})
+		return
+	}
+	workerID, action := parts[0], parts[1]
+	switch action {
+	case "pause", "resume":
+		worker, err := s.store.SetWorkerPaused(r.Context(), workerID, action == "pause")
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, worker)
+	case "config":
+		var req protocol.WorkerConfigUpdateRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		worker, err := s.store.UpdateWorkerConfig(r.Context(), workerID, req)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		s.pushToWorker(workerID, protocol.WSTypeConfigUpdate, worker)
+		writeJSON(w, http.StatusOK, worker)
+	case "wake":
+		woken := s.pushToWorker(workerID, protocol.WSTypeWake, map[string]string{"reason": "manual_wake"})
+		writeJSON(w, http.StatusOK, map[string]any{"worker_id": workerID, "woken": woken})
+	case "events":
+		var req protocol.RecordWorkerEventRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		ev, err := s.store.RecordWorkerEvent(r.Context(), workerID, req.Kind, req.TaskID, req.Message)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, ev)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown worker action"})
+	}
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
