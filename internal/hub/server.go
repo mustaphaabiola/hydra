@@ -83,6 +83,7 @@ func NewServer(st *store.Store, cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.Handle("/ws", s.requireAuth(http.HandlerFunc(s.handleWS)))
 	return mux
 }
 
@@ -124,6 +125,69 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"commit":  buildinfo.Commit(),
 		"time":    time.Now().UTC(),
 	})
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	workerID := r.URL.Query().Get("worker_id")
+	if workerID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "worker_id query param required"})
+		return
+	}
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	wc := &wsConn{workerID: workerID, conn: conn}
+	s.wsMu.Lock()
+	if old, ok := s.conns[workerID]; ok {
+		_ = old.conn.Close()
+	}
+	s.conns[workerID] = wc
+	s.wsMu.Unlock()
+
+	defer func() {
+		s.wsMu.Lock()
+		if cur, ok := s.conns[workerID]; ok && cur == wc {
+			delete(s.conns, workerID)
+		}
+		s.wsMu.Unlock()
+		_ = conn.Close()
+	}()
+
+	for {
+		var env protocol.WSEnvelope
+		if err := conn.ReadJSON(&env); err != nil {
+			return
+		}
+		switch env.Type {
+		case protocol.WSTypePing:
+			_ = wc.send(protocol.WSEnvelope{Type: protocol.WSTypePong})
+		case protocol.WSTypeAckSteer:
+			var req protocol.AckSteerRequest
+			if json.Unmarshal(env.Payload, &req) == nil && req.SteerID > 0 {
+				_ = s.store.AckSteer(r.Context(), req.SteerID, workerID)
+			}
+		case protocol.WSTypeHeartbeat:
+			var req protocol.HeartbeatRequest
+			if json.Unmarshal(env.Payload, &req) == nil {
+				_, _, _ = s.store.Heartbeat(r.Context(), workerID, req.TaskID, s.cfg.LeaseDuration)
+			}
+		}
+	}
+}
+
+func (s *Server) pushToWorker(workerID string, msgType protocol.WSMessageType, payload any) bool {
+	s.wsMu.RLock()
+	wc := s.conns[workerID]
+	s.wsMu.RUnlock()
+	if wc == nil {
+		return false
+	}
+	b, _ := json.Marshal(payload)
+	if err := wc.send(protocol.WSEnvelope{Type: msgType, Payload: b}); err != nil {
+		return false
+	}
+	return true
 }
 
 func nonEmpty(v, fallback string) string {
