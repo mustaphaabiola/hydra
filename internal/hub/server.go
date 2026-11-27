@@ -92,6 +92,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/workers/heartbeat", s.requireAuth(http.HandlerFunc(s.handleHeartbeat)))
 	mux.Handle("/api/v1/workers/", s.requireAuth(http.HandlerFunc(s.handleWorkerSubroutes)))
 	mux.Handle("/api/v1/config", s.requireAuth(http.HandlerFunc(s.handleConfig)))
+	mux.Handle("/api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleTasks)))
+	mux.Handle("/api/v1/dags", s.requireAuth(http.HandlerFunc(s.handleDAGs)))
+	mux.Handle("/api/v1/tasks/claim", s.requireAuth(http.HandlerFunc(s.handleClaimTask)))
 	return mux
 }
 
@@ -332,6 +335,53 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		tasks, err := s.store.ListTasks(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+	case http.MethodPost:
+		var req protocol.DispatchTaskRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if rc, err := s.store.GetRuntimeConfig(r.Context()); err == nil {
+			if rc.MaxSpendUSD > 0 && rc.SpentUSD >= rc.MaxSpendUSD {
+				writeJSON(w, http.StatusPaymentRequired, map[string]string{
+					"error": fmt.Sprintf("global spending limit reached ($%.2f / $%.2f)", rc.SpentUSD, rc.MaxSpendUSD),
+				})
+				return
+			}
+			if rc.MaxTokens > 0 && (rc.InputTokens+rc.OutputTokens) >= rc.MaxTokens {
+				writeJSON(w, http.StatusPaymentRequired, map[string]string{
+					"error": fmt.Sprintf("global token limit reached (%d / %d)", rc.InputTokens+rc.OutputTokens, rc.MaxTokens),
+				})
+				return
+			}
+			if req.Model == "" && rc.DefaultModel != "" {
+				req.Model = rc.DefaultModel
+			}
+		}
+		s.applyRepoDefaults(r.Context(), &req.Repo, &req.RepoURL, &req.BaseBranch)
+		s.applyDefaultTags(r.Context(), &req.RequiredTags, req.Pipeline)
+		task, err := s.store.CreateTask(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.store.AppendTranscript(r.Context(), task.ID, "commander", "user", task.Prompt)
+		s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "task_dispatched"})
+		writeJSON(w, http.StatusCreated, task)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
 func (s *Server) applyRepoDefaults(ctx context.Context, repo, repoURL, baseBranch *string) {
 	rc, _ := s.store.GetRuntimeConfig(ctx)
 	if *repo == "" {
@@ -392,6 +442,73 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+func (s *Server) handleDAGs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.DispatchDAGRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.applyRepoDefaults(r.Context(), &req.Repo, &req.RepoURL, &req.BaseBranch)
+	for i := range req.Tasks {
+		s.applyDefaultTags(r.Context(), &req.Tasks[i].RequiredTags, req.Tasks[i].Pipeline)
+	}
+	resp, err := s.store.CreateDAG(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.ClaimTaskRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	task, err := s.store.ClaimNextTask(r.Context(), req.WorkerID, s.cfg.LeaseDuration)
+	if err != nil {
+		if errors.Is(err, store.ErrWorkerUnavailable) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if task == nil {
+		writeJSON(w, http.StatusOK, protocol.ClaimTaskResponse{})
+		return
+	}
+	steers, _ := s.store.GetPendingSteers(r.Context(), task.ID)
+	transcript, _ := s.store.ListTranscript(r.Context(), task.ID)
+	resolvedModel := task.Model
+	if resolvedModel == "" {
+		if wkr, err := s.store.GetWorker(r.Context(), req.WorkerID); err == nil && wkr.Model != "" {
+			resolvedModel = wkr.Model
+		} else if rc, err := s.store.GetRuntimeConfig(r.Context()); err == nil && rc.DefaultModel != "" {
+			resolvedModel = rc.DefaultModel
+		}
+	}
+	writeJSON(w, http.StatusOK, protocol.ClaimTaskResponse{
+		Task:          task,
+		PendingSteers: steers,
+		Transcript:    transcript,
+		Model:         resolvedModel,
+	})
 }
 
 func nonEmpty(v, fallback string) string {
