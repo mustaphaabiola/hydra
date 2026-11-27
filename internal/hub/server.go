@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -90,6 +91,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/workers/register", s.requireAuth(http.HandlerFunc(s.handleRegisterWorker)))
 	mux.Handle("/api/v1/workers/heartbeat", s.requireAuth(http.HandlerFunc(s.handleHeartbeat)))
 	mux.Handle("/api/v1/workers/", s.requireAuth(http.HandlerFunc(s.handleWorkerSubroutes)))
+	mux.Handle("/api/v1/config", s.requireAuth(http.HandlerFunc(s.handleConfig)))
 	return mux
 }
 
@@ -328,6 +330,68 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		PendingSteers:  pending,
 		CancelTask:     cancelTask,
 	})
+}
+
+func (s *Server) applyRepoDefaults(ctx context.Context, repo, repoURL, baseBranch *string) {
+	rc, _ := s.store.GetRuntimeConfig(ctx)
+	if *repo == "" {
+		if rc.Repo != "" {
+			*repo = rc.Repo
+		} else {
+			*repo = s.cfg.DefaultRepo
+		}
+	}
+	if *repoURL == "" {
+		if rc.RepoURL != "" && (*repo == "" || *repo == rc.Repo) {
+			*repoURL = rc.RepoURL
+		} else if *repo != "" {
+			*repoURL = "https://github.com/" + strings.Trim(*repo, "/") + ".git"
+		}
+	}
+	if *baseBranch == "" && rc.BaseBranch != "" {
+		*baseBranch = rc.BaseBranch
+	}
+}
+
+func (s *Server) applyDefaultTags(ctx context.Context, requiredTags *[]string, pipeline []protocol.PipelineStage) {
+	if len(*requiredTags) > 0 || len(pipeline) > 0 {
+		return
+	}
+	if rc, err := s.store.GetRuntimeConfig(ctx); err == nil && len(rc.DefaultTags) > 0 {
+		*requiredTags = append([]string(nil), rc.DefaultTags...)
+	}
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		rc, err := s.store.GetRuntimeConfig(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if rc.Repo == "" {
+			rc.Repo = s.cfg.DefaultRepo
+		}
+		if rc.BaseBranch == "" {
+			rc.BaseBranch = "main"
+		}
+		writeJSON(w, http.StatusOK, rc)
+	case http.MethodPost:
+		var req protocol.RuntimeConfig
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		updated, err := s.store.SetRuntimeConfig(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
 }
 
 func nonEmpty(v, fallback string) string {
