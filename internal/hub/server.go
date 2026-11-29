@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleTasks)))
 	mux.Handle("/api/v1/dags", s.requireAuth(http.HandlerFunc(s.handleDAGs)))
 	mux.Handle("/api/v1/tasks/claim", s.requireAuth(http.HandlerFunc(s.handleClaimTask)))
+	mux.Handle("/api/v1/steers/ack", s.requireAuth(http.HandlerFunc(s.handleAckSteer)))
 	return mux
 }
 
@@ -509,6 +510,126 @@ func (s *Server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
 		Transcript:    transcript,
 		Model:         resolvedModel,
 	})
+}
+
+func (s *Server) handleSteerTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.SteerTaskRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
+		return
+	}
+	if req.Sender == "" {
+		req.Sender = "commander"
+	}
+
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if task.State.IsTerminal() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot steer terminal task"})
+		return
+	}
+
+	sm, err := s.store.EnqueueSteer(r.Context(), task.ID, task.AssignedWorkerID, req.Sender, req.Message)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.store.AppendTranscript(r.Context(), task.ID, req.Sender, "steer", req.Message)
+
+	if task.State == protocol.TaskStateNeedsInput {
+		_, _ = s.store.TransitionTask(r.Context(), task.ID, protocol.TaskStateRunning, req.Sender, "input provided via steer")
+	}
+
+	// Push immediately over WebSocket if target worker is connected (NFR-02: <3s steering latency).
+	pushed := false
+	if task.AssignedWorkerID != "" {
+		if s.pushToWorker(task.AssignedWorkerID, protocol.WSTypeSteer, sm) {
+			_ = s.store.MarkSteerDelivered(r.Context(), sm.ID)
+			pushed = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"steer":          sm,
+		"pushed_live_ws": pushed,
+	})
+}
+
+func (s *Server) handleAckSteer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.AckSteerRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.store.AckSteer(r.Context(), req.SteerID, req.WorkerID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	assigned := task.AssignedWorkerID
+	_ = s.store.ReleaseFiles(r.Context(), taskID, nil)
+	updated, err := s.store.TransitionTask(r.Context(), taskID, protocol.TaskStateCancelled, "commander", "cancelled by commander")
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if assigned != "" {
+		s.pushToWorker(assigned, protocol.WSTypeCancel, map[string]string{"task_id": taskID})
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleHandoffNote(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.HandoffNoteRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.store.AppendEvent(r.Context(), task.ID, "HANDOFF_NOTE", req.Author, req.Note)
+	if s.gh != nil && task.Repo != "" {
+		if task.PRNumber > 0 {
+			_ = s.gh.PostPRComment(r.Context(), task.Repo, task.PRNumber, fmt.Sprintf("**Handoff (%s):**\n\n%s", req.Author, req.Note))
+		}
+		// Also persist to orphan branch refs/heads/agent-state (FR-16, NFR-05).
+		_ = s.gh.WriteAgentState(r.Context(), task.Repo, fmt.Sprintf("tasks/%s/handoff.md", task.ID), req.Note, "hydra: handoff note for "+task.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func nonEmpty(v, fallback string) string {
