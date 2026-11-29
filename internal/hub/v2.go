@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mustaphaabiola/hydra/internal/github"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func (s *Server) handleWorkflows(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +112,52 @@ func (s *Server) fireWorkflowEvent(ctx context.Context, eventType string, vars m
 			}
 			s.applyRepoDefaults(ctx, &dreq.Repo, &dreq.RepoURL, &dreq.BaseBranch)
 			_, _ = s.store.CreateTask(ctx, dreq)
+		}
+	}
+}
+
+// monitorDeployments checks GitHub deployment health for recently merged tasks.
+func (s *Server) monitorDeployments(ctx context.Context) {
+	dm, ok := s.gh.(github.DeploymentMonitor)
+	if !ok || s.gh == nil {
+		return
+	}
+	tasks, err := s.store.ListTasks(ctx)
+	if err != nil {
+		return
+	}
+	for _, t := range tasks {
+		if t.State != protocol.TaskStateMerged || t.Repo == "" {
+			continue
+		}
+		// Only terminal deployment states stop polling; "none" is non-terminal because GitHub may
+		// create the deployment asynchronously after merge (stop after 15m if still never created).
+		if t.DeploymentStatus == "success" || t.DeploymentStatus == "failure" || t.DeploymentStatus == "error" {
+			continue
+		}
+		if t.DeploymentStatus == "none" && time.Since(t.UpdatedAt) > 15*time.Minute {
+			continue
+		}
+		sha := t.MergeCommitSHA
+		if sha == "" {
+			sha = t.LastCommitSHA
+		}
+		if sha == "" {
+			continue
+		}
+		res, err := dm.GetDeploymentStatus(ctx, t.Repo, sha)
+		if err != nil || res == nil {
+			continue
+		}
+		if res.State != "" && res.State != t.DeploymentStatus {
+			_ = s.store.UpdateTaskMergeAndDeployment(ctx, t.ID, "", res.State)
+			if res.State == "success" {
+				_ = s.store.AppendEvent(ctx, t.ID, "DEPLOYMENT_HEALTHY", "deploy-monitor", res.Environment+": "+res.Description)
+				s.fireWorkflowEvent(ctx, "DEPLOYMENT_HEALTHY", map[string]string{"task_id": t.ID, "env": res.Environment, "sha": sha})
+			} else if res.State == "failure" || res.State == "error" {
+				_ = s.store.AppendEvent(ctx, t.ID, "DEPLOYMENT_FAILED", "deploy-monitor", res.Environment+": "+res.Description)
+				s.fireWorkflowEvent(ctx, "DEPLOYMENT_FAILED", map[string]string{"task_id": t.ID, "env": res.Environment, "sha": sha, "error": res.Description})
+			}
 		}
 	}
 }
