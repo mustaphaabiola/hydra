@@ -512,6 +512,202 @@ func (s *Server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleTaskSignal(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.WorkerSignalRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.TaskID = taskID
+
+	task, err := s.ProcessSignal(r.Context(), req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+// ProcessSignal handles the 4 normalized worker signals (FR-11, FR-07, FR-08, FR-13, FR-19).
+func (s *Server) ProcessSignal(ctx context.Context, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
+	task, err := s.store.GetTask(ctx, req.TaskID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Always persist branch/commit/session updates if provided.
+	upd := store.TaskUpdate{}
+	hasUpd := false
+	if req.Branch != "" {
+		upd.Branch = &req.Branch
+		hasUpd = true
+	}
+	if req.CommitSHA != "" {
+		upd.LastCommitSHA = &req.CommitSHA
+		hasUpd = true
+	}
+	if req.SessionID != "" {
+		upd.SessionID = &req.SessionID
+		hasUpd = true
+	}
+	if req.Message != "" {
+		upd.Summary = &req.Message
+		hasUpd = true
+	}
+	if len(req.ChangedFiles) > 0 {
+		files := append([]string(nil), req.ChangedFiles...)
+		upd.ChangedFiles = &files
+		hasUpd = true
+	}
+	if hasUpd {
+		if task, err = s.store.UpdateTaskFields(ctx, task.ID, upd); err != nil {
+			return nil, err
+		}
+	}
+
+	if req.CommitSHA != "" && (req.CheckpointReason != "" || req.Signal == protocol.SignalCooldown || req.Signal == protocol.SignalSubmitted) {
+		reason := req.CheckpointReason
+		if reason == "" {
+			reason = strings.ToLower(string(req.Signal))
+		}
+		_, _ = s.store.RecordCheckpoint(ctx, protocol.TaskCheckpoint{
+			TaskID:       task.ID,
+			WorkerID:     req.WorkerID,
+			Provider:     req.Provider,
+			Branch:       nonEmpty(req.Branch, task.Branch),
+			CommitSHA:    req.CommitSHA,
+			Reason:       reason,
+			Summary:      req.Message,
+			ChangedFiles: req.ChangedFiles,
+		})
+	}
+
+	if req.CostUSD > 0 || req.InputTokens > 0 || req.OutputTokens > 0 {
+		_ = s.store.RecordUsage(ctx, task.ID, req.WorkerID, req.CostUSD, req.InputTokens, req.OutputTokens)
+	}
+
+	if req.CheckpointError != "" {
+		_ = s.store.AppendEvent(ctx, task.ID, "CHECKPOINT_FAILED", req.WorkerID, req.CheckpointError)
+		_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "system", "CHECKPOINT PUSH FAILED: "+req.CheckpointError)
+	}
+
+	if req.Failed {
+		_ = s.store.ReleaseFiles(ctx, task.ID, nil)
+		_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "system", "ERROR: "+req.Message)
+		s.store.RecordWorkerOutcome(ctx, req.WorkerID, false)
+		if req.CheckpointError != "" {
+			escMsg := fmt.Sprintf("Task failed on %s and local checkpoint push failed (%s); refusing silent requeue to prevent work loss. Original error: %s",
+				req.WorkerID, req.CheckpointError, req.Message)
+			t, err := s.store.TransitionTask(ctx, task.ID, protocol.TaskStateNeedsInput, req.WorkerID, escMsg)
+			if err == nil {
+				s.fireWorkflowEvent(ctx, "NEEDS_INPUT", map[string]string{"task_id": task.ID, "worker_id": req.WorkerID, "question": escMsg})
+				s.notifySSE("checkpoint_failed")
+			}
+			return t, err
+		}
+		if req.Transient {
+			if requeued, updated, rerr := s.store.RequeueForRetry(ctx, task.ID, req.WorkerID, req.Message); rerr == nil && requeued {
+				s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "checkpoint_retry"})
+				s.notifySSE("task_retry")
+				return updated, nil
+			}
+		}
+		t, err := s.store.TransitionTask(ctx, task.ID, protocol.TaskStateFailed, req.WorkerID, req.Message)
+		if err == nil {
+			s.fireWorkflowEvent(ctx, "TASK_FAILED", map[string]string{"task_id": task.ID, "worker_id": req.WorkerID, "error": req.Message})
+			s.notifySSE("task_failed")
+		}
+		return t, err
+	}
+
+	switch req.Signal {
+	case protocol.SignalWorking:
+		if task.State == protocol.TaskStateLeased || task.State == protocol.TaskStateNeedsInput {
+			task, err = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateRunning, req.WorkerID, req.Message)
+			if err != nil {
+				return nil, err
+			}
+		}
+		_, _, _ = s.store.Heartbeat(ctx, req.WorkerID, task.ID, s.cfg.LeaseDuration)
+		return task, nil
+
+	case protocol.SignalNeedsInput:
+		_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "assistant", req.Message)
+		t, err := s.store.TransitionTask(ctx, task.ID, protocol.TaskStateNeedsInput, req.WorkerID, req.Message)
+		if err == nil {
+			s.fireWorkflowEvent(ctx, "NEEDS_INPUT", map[string]string{"task_id": task.ID, "worker_id": req.WorkerID, "question": req.Message})
+		}
+		return t, err
+
+	case protocol.SignalCooldown:
+		until := time.Now().UTC().Add(5 * time.Minute)
+		if req.RetryAfter != nil && !req.RetryAfter.IsZero() {
+			until = req.RetryAfter.UTC()
+		}
+		_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "system", "COOLDOWN/QUOTA: "+req.Message)
+		requeued, err := s.store.SetWorkerCooldown(ctx, req.WorkerID, until, req.Message)
+		if err != nil {
+			return nil, err
+		}
+		if requeued != nil {
+			// If checkpoint push failed during cooldown, escalate to NEEDS_INPUT instead of blindly re-queuing
+			// onto another worker that would lack the unpushed local commits.
+			if req.CheckpointError != "" {
+				escMsg := fmt.Sprintf("Worker %s hit cooldown (%s), but checkpoint push failed (%s); refusing silent failover to prevent work loss.",
+					req.WorkerID, req.Message, req.CheckpointError)
+				t, terr := s.store.TransitionTask(ctx, requeued.ID, protocol.TaskStateNeedsInput, req.WorkerID, escMsg)
+				if terr == nil {
+					s.fireWorkflowEvent(ctx, "NEEDS_INPUT", map[string]string{"task_id": requeued.ID, "worker_id": req.WorkerID, "question": escMsg})
+					s.notifySSE("checkpoint_failed")
+					return t, nil
+				}
+			}
+			// Engine fallback: shift required_tags to next fallback engine if configured.
+			failedCLI := req.Provider
+			if failedCLI == "" {
+				if wkr, werr := s.store.GetWorker(ctx, req.WorkerID); werr == nil && len(wkr.SupportedCLIs) > 0 {
+					failedCLI = wkr.SupportedCLIs[0]
+				}
+			}
+			rc, _ := s.store.GetRuntimeConfig(ctx)
+			if shifted, nextTags, _ := s.store.AdvanceTaskFallback(ctx, requeued.ID, failedCLI, rc.FallbackOrder); shifted {
+				s.log.Printf("task %s fell back from %s to tags %v", requeued.ID, failedCLI, nextTags)
+				requeued, _ = s.store.GetTask(ctx, requeued.ID)
+			}
+			s.fireWorkflowEvent(ctx, "COOLDOWN_REQUEUE", map[string]string{"task_id": requeued.ID, "worker_id": req.WorkerID, "reason": req.Message})
+			s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": requeued.ID, "reason": "cooldown_fallback"})
+			return requeued, nil
+		}
+		return s.store.GetTask(ctx, task.ID)
+
+	case protocol.SignalSubmitted:
+		if req.Message != "" {
+			_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "assistant", req.Message)
+		}
+		_ = s.store.ReleaseFiles(ctx, task.ID, nil)
+		stage := task.ActiveStage()
+		if stage != nil && stage.Kind == protocol.StageReview {
+			return s.handleReviewSubmission(ctx, task, req)
+		}
+		// Implementation stage requires a verified commit SHA when a Git repo is attached (FR-11).
+		if (task.Repo != "" || task.RepoURL != "") && task.LastCommitSHA == "" && req.CommitSHA == "" {
+			return nil, errors.New("SUBMITTED signal for implement stage requires verified commit_sha")
+		}
+		return s.handleImplementSubmission(ctx, task, req)
+
+	default:
+		return nil, fmt.Errorf("unknown signal %q", req.Signal)
+	}
+}
+
 func (s *Server) handleImplementSubmission(ctx context.Context, task *protocol.Task, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
 	// Clear rebase flag and invalidate any prior review approval now that a fresh commit was pushed.
 	f := false
