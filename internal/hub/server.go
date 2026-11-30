@@ -606,6 +606,124 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request, taskID
 	writeJSON(w, http.StatusOK, updated)
 }
 
+func (s *Server) handleApproveMerge(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.ApproveMergeRequest
+	_ = readJSON(r, &req)
+
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	merged, err := s.performMerge(r.Context(), task, req.MergeMethod, req.Force)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, merged)
+}
+
+func (s *Server) performMerge(ctx context.Context, task *protocol.Task, method string, force bool) (*protocol.Task, error) {
+	// Strict review guarantee: if the pipeline includes a review stage, require APPROVED review bound to the exact current commit SHA.
+	if !force {
+		hasReviewStage := false
+		for _, st := range task.Pipeline {
+			if st.Kind == protocol.StageReview {
+				hasReviewStage = true
+				break
+			}
+		}
+		if hasReviewStage {
+			if task.ReviewStatus != string(protocol.VerdictApproved) {
+				return nil, fmt.Errorf("cannot merge: review stage has not been APPROVED (status=%q)", task.ReviewStatus)
+			}
+			if task.LastCommitSHA != "" && task.ReviewedCommitSHA != task.LastCommitSHA {
+				return nil, fmt.Errorf("cannot merge: review approval is stale (reviewed SHA %q != current HEAD %q)", task.ReviewedCommitSHA, task.LastCommitSHA)
+			}
+		}
+	}
+
+	if !force {
+		if s.gh == nil {
+			return nil, errors.New("cannot merge: GitHub client is not configured (use force=true to mark merged without GitHub)")
+		}
+		if task.Repo == "" {
+			return nil, errors.New("cannot merge: task has no GitHub repository configured")
+		}
+		if task.PRNumber <= 0 {
+			return nil, errors.New("cannot merge: task has no Pull Request to merge")
+		}
+	}
+
+	if s.gh != nil && task.Repo != "" && task.PRNumber > 0 {
+		// Verify CI is strictly green unless forced (FR-14); fail closed on missing CI or lookup error.
+		if !force && task.LastCommitSHA != "" {
+			ci, err := s.gh.GetCIStatus(ctx, task.Repo, task.LastCommitSHA)
+			if err != nil {
+				return nil, fmt.Errorf("cannot merge: failed to verify CI status: %w", err)
+			}
+			if ci == nil || ci.State != "success" {
+				st := "unknown"
+				sum := ""
+				if ci != nil {
+					st = ci.State
+					sum = ci.Summary
+				}
+				return nil, fmt.Errorf("cannot merge: CI status is %s (%s); passing CI checks are required", st, sum)
+			}
+		}
+		// Check for merge conflicts / stale base (FR-15) AND verify exact commit SHA before merge; fail closed on lookup error.
+		pr, err := s.gh.GetPR(ctx, task.Repo, task.PRNumber)
+		if err != nil {
+			if !force {
+				return nil, fmt.Errorf("cannot merge: failed to fetch PR #%d: %w", task.PRNumber, err)
+			}
+		} else if pr != nil {
+			if !force && task.LastCommitSHA != "" && pr.HeadSHA != "" && pr.HeadSHA != task.LastCommitSHA {
+				return nil, fmt.Errorf("exact commit SHA mismatch before merge: PR #%d head is %s, expected verified commit %s", task.PRNumber, pr.HeadSHA, task.LastCommitSHA)
+			}
+			if pr.MergeableState == "dirty" || (pr.Mergeable != nil && !*pr.Mergeable) {
+				t := true
+				_, _ = s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{NeedsRebase: &t})
+				_, _ = s.store.EnqueueSteer(ctx, task.ID, "", "hub",
+					fmt.Sprintf("Base branch %q has advanced with merge conflicts. Please rebase branch %q onto origin/%s, resolve conflicts, and push.", task.BaseBranch, task.Branch, task.BaseBranch))
+				_, _ = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateQueued, "hub", "merge conflict detected; routing rebase turn")
+				return nil, errors.New("PR has merge conflicts; routed rebase turn back to worker queue")
+			}
+		}
+		var mergeSHA string
+		if vm, ok := s.gh.(github.VerifiedMerger); ok {
+			expectedSHA := task.LastCommitSHA
+			if force {
+				expectedSHA = ""
+			}
+			mergeSHA, err = vm.MergePRWithSHA(ctx, task.Repo, task.PRNumber, method, expectedSHA)
+			if err != nil {
+				return nil, fmt.Errorf("github verified merge PR #%d: %w", task.PRNumber, err)
+			}
+		} else {
+			if err := s.gh.MergePR(ctx, task.Repo, task.PRNumber, method); err != nil {
+				return nil, fmt.Errorf("github merge PR #%d: %w", task.PRNumber, err)
+			}
+		}
+		_ = s.store.UpdateTaskMergeAndDeployment(ctx, task.ID, mergeSHA, "pending")
+	}
+
+	_ = s.store.ReleaseFiles(ctx, task.ID, nil)
+	if task.State != protocol.TaskStateApproved && protocol.ValidTransition(task.State, protocol.TaskStateApproved) {
+		var err error
+		task, err = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, "commander", "approved for merge")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateMerged, "commander", "PR merged")
+}
+
 func (s *Server) handleHandoffNote(w http.ResponseWriter, r *http.Request, taskID string) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
