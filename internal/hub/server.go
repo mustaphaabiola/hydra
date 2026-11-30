@@ -512,6 +512,190 @@ func (s *Server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleImplementSubmission(ctx context.Context, task *protocol.Task, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
+	// Clear rebase flag and invalidate any prior review approval now that a fresh commit was pushed.
+	f := false
+	emptySHA := ""
+	pendingRev := "PENDING"
+	implWorker := req.WorkerID
+	task, _ = s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{
+		NeedsRebase:           &f,
+		ImplementedByWorkerID: &implWorker,
+		ReviewedCommitSHA:     &emptySHA,
+		ReviewStatus:          &pendingRev,
+	})
+	s.store.RecordWorkerOutcome(ctx, req.WorkerID, true)
+
+	// Active file collision check against reservations and other in-flight tasks.
+	if len(task.ChangedFiles) > 0 {
+		if collisions, err := s.store.DetectFileCollisions(ctx); err == nil {
+			for _, c := range collisions {
+				if c.TaskA == task.ID || c.TaskB == task.ID {
+					_ = s.store.AppendEvent(ctx, task.ID, "FILE_COLLISION", "collision-detector", c.Detail)
+					s.fireWorkflowEvent(ctx, "FILE_COLLISION", map[string]string{
+						"task_id": task.ID,
+						"path":    c.Path,
+						"detail":  c.Detail,
+					})
+				}
+			}
+		}
+	}
+
+	// Open or update GitHub PR with structured handoff summary (FR-13).
+	if s.gh != nil && task.Repo != "" && task.Branch != "" {
+		body := fmt.Sprintf("## Hydra Task `%s`\n\n**Worker:** `%s`\n**Commit:** `%s`\n\n### Summary\n%s\n\n### Tests Run\n%s\n",
+			task.ID, req.WorkerID, task.LastCommitSHA, req.Message, nonEmpty(req.TestsRun, "Not reported"))
+		pr, err := s.gh.CreateOrUpdatePR(ctx, task.Repo, task.Branch, task.BaseBranch, task.Title, body)
+		if err != nil {
+			s.log.Printf("create/update PR for %s failed: %v", task.ID, err)
+		} else if pr != nil {
+			ci := "pending"
+			task, _ = s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{
+				PRNumber: &pr.Number,
+				PRURL:    &pr.HTMLURL,
+				CIStatus: &ci,
+			})
+		}
+		// Wait for GitHub Actions CI gate (FR-14).
+		return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateCIPending, req.WorkerID, "PR updated; awaiting CI")
+	}
+
+	// No GitHub client configured: advance pipeline directly.
+	return s.advanceAfterCI(ctx, task, req.WorkerID)
+}
+
+func (s *Server) handleReviewSubmission(ctx context.Context, task *protocol.Task, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
+	rev := req.Review
+	if rev == nil || (rev.Verdict != protocol.VerdictApproved && rev.Verdict != protocol.VerdictChangesRequested) {
+		return nil, errors.New("review submission requires an explicit structured verdict (APPROVED or CHANGES_REQUESTED)")
+	}
+
+	// Post structured review comment to PR (FR-16, FR-19).
+	if s.gh != nil && task.Repo != "" && task.PRNumber > 0 {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "## Hydra Review (%s) — **%s**\n\n%s\n", req.WorkerID, rev.Verdict, rev.Summary)
+		for _, c := range rev.Comments {
+			if c.File != "" {
+				fmt.Fprintf(&sb, "- `%s:%d`: %s\n", c.File, c.Line, c.Comment)
+			} else {
+				fmt.Fprintf(&sb, "- %s\n", c.Comment)
+			}
+		}
+		_ = s.gh.PostPRComment(ctx, task.Repo, task.PRNumber, sb.String())
+	}
+
+	rounds := task.ReviewRounds + 1
+	revWorker := req.WorkerID
+	revStatus := string(rev.Verdict)
+	upd := store.TaskUpdate{
+		ReviewedByWorkerID: &revWorker,
+		ReviewStatus:       &revStatus,
+		ReviewRounds:       &rounds,
+	}
+	if rev.Verdict == protocol.VerdictApproved {
+		sha := task.LastCommitSHA
+		upd.ReviewedCommitSHA = &sha
+	}
+	task, _ = s.store.UpdateTaskFields(ctx, task.ID, upd)
+	s.store.RecordWorkerOutcome(ctx, req.WorkerID, true)
+
+	if rev.Verdict == protocol.VerdictApproved {
+		s.notifySSE("review_approved")
+		return s.advancePastReview(ctx, task, req.WorkerID)
+	}
+
+	// CHANGES_REQUESTED: route structured feedback back to implement stage (FR-19).
+	var fb strings.Builder
+	fmt.Fprintf(&fb, "Reviewer (%s) requested changes:\n%s\n", req.WorkerID, rev.Summary)
+	for _, c := range rev.Comments {
+		if c.File != "" {
+			fmt.Fprintf(&fb, "- %s:%d: %s\n", c.File, c.Line, c.Comment)
+		} else {
+			fmt.Fprintf(&fb, "- %s\n", c.Comment)
+		}
+	}
+	_ = s.store.AppendEvent(ctx, task.ID, "REVIEW_CHANGES_REQUESTED", req.WorkerID, fb.String())
+	_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "steer", fb.String())
+
+	// Bounded review cycles: escalate to NEEDS_INPUT (Intervention Inbox) when max_review_rounds is reached.
+	if task.MaxReviewRounds > 0 && rounds >= task.MaxReviewRounds {
+		escMsg := fmt.Sprintf("Review round limit reached (%d/%d). Last reviewer feedback:\n%s", rounds, task.MaxReviewRounds, fb.String())
+		t, err := s.store.TransitionTask(ctx, task.ID, protocol.TaskStateNeedsInput, req.WorkerID, escMsg)
+		if err == nil {
+			s.fireWorkflowEvent(ctx, "NEEDS_INPUT", map[string]string{"task_id": task.ID, "worker_id": req.WorkerID, "question": escMsg})
+			s.notifySSE("needs_input")
+		}
+		return t, err
+	}
+
+	// Reset stage back to first implement stage and clear cross-provider session_id.
+	implIdx := 0
+	for i, st := range task.Pipeline {
+		if st.Kind == protocol.StageImplement {
+			implIdx = i
+			break
+		}
+	}
+	emptySID := ""
+	task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &implIdx, SessionID: &emptySID})
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.store.EnqueueSteer(ctx, task.ID, "", req.WorkerID, fb.String())
+	// Release reviewer and set state to QUEUED so an implementer claims it.
+	task, err = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateQueued, req.WorkerID, "review requested changes")
+	if err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+func (s *Server) advanceAfterCI(ctx context.Context, task *protocol.Task, actor string) (*protocol.Task, error) {
+	nextStage := task.CurrentStage + 1
+	emptySID := ""
+	if nextStage < len(task.Pipeline) {
+		st := task.Pipeline[nextStage]
+		switch st.Kind {
+		case protocol.StageReview:
+			// Clear machine/provider-local session_id when handing off from implement -> review.
+			task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &nextStage, SessionID: &emptySID})
+			if err != nil {
+				return nil, err
+			}
+			return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateReview, actor, "CI green; advancing to review")
+		case protocol.StageMerge:
+			task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &nextStage, SessionID: &emptySID})
+			if err != nil {
+				return nil, err
+			}
+			task, err = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, actor, "CI green; ready to merge")
+			if err != nil {
+				return nil, err
+			}
+			return s.performMerge(ctx, task, "squash", false)
+		}
+	}
+	return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, actor, "CI green; ready for approval/merge")
+}
+
+func (s *Server) advancePastReview(ctx context.Context, task *protocol.Task, actor string) (*protocol.Task, error) {
+	nextStage := task.CurrentStage + 1
+	emptySID := ""
+	if nextStage < len(task.Pipeline) && task.Pipeline[nextStage].Kind == protocol.StageMerge {
+		task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &nextStage, SessionID: &emptySID})
+		if err != nil {
+			return nil, err
+		}
+		task, err = s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, actor, "review approved; auto-merging")
+		if err != nil {
+			return nil, err
+		}
+		return s.performMerge(ctx, task, "squash", false)
+	}
+	return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, actor, "review approved")
+}
+
 func (s *Server) handleSteerTask(w http.ResponseWriter, r *http.Request, taskID string) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
