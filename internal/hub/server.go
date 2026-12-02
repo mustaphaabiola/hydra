@@ -2,7 +2,10 @@ package hub
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/dags", s.requireAuth(http.HandlerFunc(s.handleDAGs)))
 	mux.Handle("/api/v1/tasks/claim", s.requireAuth(http.HandlerFunc(s.handleClaimTask)))
 	mux.Handle("/api/v1/steers/ack", s.requireAuth(http.HandlerFunc(s.handleAckSteer)))
+	mux.HandleFunc("/webhooks/github", s.handleGitHubWebhook)
 	return mux
 }
 
@@ -1128,6 +1132,73 @@ func (s *Server) handleHandoffNote(w http.ResponseWriter, r *http.Request, taskI
 		_ = s.gh.WriteAgentState(r.Context(), task.Repo, fmt.Sprintf("tasks/%s/handoff.md", task.ID), req.Note, "hydra: handoff note for "+task.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleGitHubWebhook accepts check_run / check_suite events for instant CI updates (FR-14).
+func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.cfg.WebhookSecret != "" {
+		sig := strings.TrimPrefix(r.Header.Get("X-Hub-Signature-256"), "sha256=")
+		mac := hmac.New(sha256.New, []byte(s.cfg.WebhookSecret))
+		mac.Write(body)
+		expected := hex.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid webhook signature"})
+			return
+		}
+	}
+	// Autonomous GitHub Issue intake on `issues` webhook events.
+	if strings.EqualFold(r.Header.Get("X-GitHub-Event"), "issues") {
+		var payload struct {
+			Action     string `json:"action"`
+			Repository struct {
+				FullName string `json:"full_name"`
+			} `json:"repository"`
+			Issue struct {
+				Number int    `json:"number"`
+				Title  string `json:"title"`
+				Body   string `json:"body"`
+				Labels []struct {
+					Name string `json:"name"`
+				} `json:"labels"`
+			} `json:"issue"`
+		}
+		if json.Unmarshal(body, &payload) == nil && (payload.Action == "opened" || payload.Action == "labeled") {
+			rc, _ := s.store.GetRuntimeConfig(r.Context())
+			wantLabel := strings.ToLower(nonEmpty(rc.IssueIntakeLabel, "hydra"))
+			matched := false
+			var labelNames []string
+			for _, lb := range payload.Issue.Labels {
+				labelNames = append(labelNames, lb.Name)
+				if strings.EqualFold(lb.Name, wantLabel) {
+					matched = true
+				}
+			}
+			if matched {
+				_, _ = s.intakeIssue(r.Context(), protocol.IssueIntakeRequest{
+					Number: payload.Issue.Number,
+					Title:  payload.Issue.Title,
+					Body:   payload.Issue.Body,
+					Labels: labelNames,
+					Repo:   payload.Repository.FullName,
+				})
+			}
+		}
+	}
+	// Trigger an immediate CI & deployment poll pass asynchronously.
+	go func() {
+		s.PollCIOnce(context.Background())
+		s.monitorDeployments(context.Background())
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
 }
 
 func nonEmpty(v, fallback string) string {

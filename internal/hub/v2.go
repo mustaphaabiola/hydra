@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/github"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
@@ -11,6 +12,52 @@ import (
 	"strings"
 	"time"
 )
+
+// handleIssueIntake converts a GitHub Issue (from webhook or API) into an orchestrated Hydra task.
+func (s *Server) handleIssueIntake(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.IssueIntakeRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	task, err := s.intakeIssue(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, task)
+}
+
+func (s *Server) intakeIssue(ctx context.Context, req protocol.IssueIntakeRequest) (*protocol.Task, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, errors.New("issue title is required")
+	}
+	prompt := fmt.Sprintf("Resolve GitHub Issue #%d: %s\n\n%s", req.Number, req.Title, strings.TrimSpace(req.Body))
+	dreq := protocol.DispatchTaskRequest{
+		Title:        fmt.Sprintf("#%d: %s", req.Number, req.Title),
+		Prompt:       prompt,
+		RequiredTags: req.RequiredTags,
+		Repo:         req.Repo,
+		SourceIssue:  req.Number,
+	}
+	s.applyRepoDefaults(ctx, &dreq.Repo, &dreq.RepoURL, &dreq.BaseBranch)
+	s.applyDefaultTags(ctx, &dreq.RequiredTags, dreq.Pipeline)
+	task, err := s.store.CreateTask(ctx, dreq)
+	if err != nil {
+		return nil, err
+	}
+	s.fireWorkflowEvent(ctx, "ISSUE_OPENED", map[string]string{
+		"task_id": task.ID,
+		"title":   task.Title,
+		"issue":   strconv.Itoa(req.Number),
+	})
+	s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "issue_intake"})
+	return task, nil
+}
 
 func (s *Server) handleWorkflows(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
