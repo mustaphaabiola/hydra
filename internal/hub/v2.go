@@ -7,11 +7,169 @@ import (
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/github"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func (s *Server) handleFileReservations(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		res, err := s.store.ListFileReservations(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"reservations": res})
+	case http.MethodPost:
+		var req protocol.ReserveFilesRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		res, err := s.store.ReserveFiles(r.Context(), req)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, store.ErrFileReserved) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"reservations": res})
+	case http.MethodDelete:
+		var req struct {
+			TaskID string   `json:"task_id"`
+			Paths  []string `json:"paths,omitempty"`
+		}
+		_ = readJSON(r, &req)
+		if req.TaskID == "" {
+			req.TaskID = r.URL.Query().Get("task_id")
+		}
+		if req.TaskID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "task_id is required"})
+			return
+		}
+		if err := s.store.ReleaseFiles(r.Context(), req.TaskID, req.Paths); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handlePeerMessages(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		to := r.URL.Query().Get("to")
+		topic := r.URL.Query().Get("topic")
+		unconsumed := r.URL.Query().Get("unconsumed") == "1" || r.URL.Query().Get("unconsumed") == "true"
+		msgs, err := s.store.ListPeerMessagesFiltered(r.Context(), to, topic, unconsumed, 100)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	case http.MethodPost:
+		var req protocol.SendPeerMessageRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		// Assign message source server-side so MCP/API callers cannot masquerade as workers.
+		if wid := strings.TrimSpace(r.Header.Get("X-Hydra-Worker-ID")); wid != "" {
+			req.Source = "worker"
+			if strings.TrimSpace(req.From) == "" {
+				req.From = wid
+			}
+		} else if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Hydra-Client")), "mcp") {
+			req.Source = "mcp"
+		} else {
+			req.Source = "api"
+		}
+		msg, err := s.store.SendPeerMessage(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		woken := false
+		if msg.To != "" && msg.To != "*" {
+			s.pushToWorker(msg.To, protocol.WSTypeVibeMessage, msg)
+			if req.Wake {
+				woken = s.pushToWorker(msg.To, protocol.WSTypeWake, map[string]any{"reason": "peer_message", "message_id": msg.ID})
+			}
+		} else {
+			s.broadcastWS(protocol.WSTypeVibeMessage, msg)
+			if req.Wake {
+				s.broadcastWS(protocol.WSTypeWake, map[string]any{"reason": "broadcast_message", "message_id": msg.ID})
+				woken = true
+			}
+		}
+		if req.Wake && woken {
+			_ = s.store.SetPeerMessageWoken(r.Context(), msg.ID, true)
+			msg.Woken = true
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"message": msg, "woken": woken})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handlePeerMessageAck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/vibe/messages/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[1] != "ack" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown route"})
+		return
+	}
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid message id"})
+		return
+	}
+	var req protocol.AckPeerMessageRequest
+	_ = readJSON(r, &req)
+	if req.Consumer == "" {
+		req.Consumer = "commander"
+	}
+	if err := s.store.AckPeerMessage(r.Context(), id, req.Consumer); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleWorkerEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	workerID := r.URL.Query().Get("worker_id")
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	events, err := s.store.ListWorkerEvents(r.Context(), workerID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
 
 // handleIssueIntake converts a GitHub Issue (from webhook or API) into an orchestrated Hydra task.
 func (s *Server) handleIssueIntake(w http.ResponseWriter, r *http.Request) {
