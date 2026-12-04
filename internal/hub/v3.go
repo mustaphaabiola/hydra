@@ -1,11 +1,127 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"time"
 )
+
+func (s *Server) handleTaskCheckpoints(w http.ResponseWriter, r *http.Request, taskID string) {
+	switch r.Method {
+	case http.MethodGet:
+		cps, err := s.store.ListCheckpoints(r.Context(), taskID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"task_id": taskID, "checkpoints": cps})
+	case http.MethodPost:
+		var cp protocol.TaskCheckpoint
+		if err := readJSON(r, &cp); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cp.TaskID = taskID
+		if cp.Reason == "" {
+			cp.Reason = "manual"
+		}
+		created, err := s.store.RecordCheckpoint(r.Context(), cp)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.notifySSE("checkpoint_recorded")
+		writeJSON(w, http.StatusCreated, created)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) buildHandoffPacket(ctx context.Context, task *protocol.Task, fromProvider, note string, toTags []string, toModel string) protocol.HandoffPacket {
+	transcript, _ := s.store.ListTranscript(ctx, task.ID)
+	checkpoints, _ := s.store.ListCheckpoints(ctx, task.ID)
+	sha := task.LastCheckpointSHA
+	if sha == "" {
+		sha = task.LastCommitSHA
+	}
+	return protocol.HandoffPacket{
+		TaskID:        task.ID,
+		Title:         task.Title,
+		FromProvider:  fromProvider,
+		FromWorkerID:  task.AssignedWorkerID,
+		ToTags:        toTags,
+		ToModel:       toModel,
+		Branch:        task.Branch,
+		CheckpointSHA: sha,
+		ChangedFiles:  task.ChangedFiles,
+		Summary:       task.Summary,
+		Note:          note,
+		Transcript:    transcript,
+		Checkpoints:   checkpoints,
+		CreatedAt:     time.Now().UTC(),
+	}
+}
+
+func (s *Server) handleProviderHandoff(w http.ResponseWriter, r *http.Request, taskID string) {
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		pkt := s.buildHandoffPacket(r.Context(), task, "", "", task.ActiveRequiredTags(), task.Model)
+		writeJSON(w, http.StatusOK, pkt)
+
+	case http.MethodPost:
+		var req protocol.HandoffTaskRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if task.State.IsTerminal() {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot hand off terminal task"})
+			return
+		}
+		prevWorker := task.AssignedWorkerID
+		if prevWorker != "" {
+			s.pushToWorker(prevWorker, protocol.WSTypeCancel, map[string]string{"task_id": task.ID})
+		}
+		_ = s.store.ReleaseFiles(r.Context(), task.ID, nil)
+
+		if req.Note != "" {
+			_ = s.store.AppendTranscript(r.Context(), task.ID, nonEmpty(req.FromProvider, "handoff"), "system", "HANDOFF NOTE: "+req.Note)
+			_, _ = s.store.EnqueueSteer(r.Context(), task.ID, "", "handoff", req.Note)
+		}
+		updated, err := s.store.ReassignTask(r.Context(), task.ID, req.TargetTags, req.TargetModel)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.store.AppendEvent(r.Context(), task.ID, "PROVIDER_HANDOFF", nonEmpty(req.FromProvider, "commander"), fmt.Sprintf("handed off to tags=%v model=%q", req.TargetTags, req.TargetModel))
+		pkt := s.buildHandoffPacket(r.Context(), updated, req.FromProvider, req.Note, req.TargetTags, req.TargetModel)
+		pkt.FromWorkerID = prevWorker
+		s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "provider_handoff"})
+		s.notifySSE("provider_handoff")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"task":    updated,
+			"handoff": pkt,
+		})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
 
 func (s *Server) notifySSE(event string) {
 	s.sseMu.RLock()
