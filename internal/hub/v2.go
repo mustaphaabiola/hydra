@@ -171,6 +171,191 @@ func (s *Server) handleWorkerEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
+func (s *Server) handleKnowledge(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		q := r.URL.Query()
+		entries, err := s.store.SearchKnowledge(r.Context(), q.Get("category"), q.Get("status"), q.Get("tag"), q.Get("q"))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"knowledge": entries})
+	case http.MethodPost:
+		var req protocol.PutKnowledgeRequest
+		if err := readJSON(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		entry, err := s.store.PutKnowledge(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleTaskTranscript(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	entries, err := s.store.ListTranscript(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task_id": taskID, "transcript": entries})
+}
+
+// handleInterveneTask provides human-in-the-loop controls (answer NEEDS_INPUT, steer, reassign, approve, retry).
+func (s *Server) handleInterveneTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.InterveneTaskRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "answer", "steer":
+		if strings.TrimSpace(req.Message) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
+			return
+		}
+		sm, err := s.store.EnqueueSteer(r.Context(), task.ID, task.AssignedWorkerID, "human", req.Message)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.store.AppendTranscript(r.Context(), task.ID, "human", "steer", req.Message)
+		if task.State == protocol.TaskStateNeedsInput {
+			_, _ = s.store.TransitionTask(r.Context(), task.ID, protocol.TaskStateRunning, "human", "human answered NEEDS_INPUT")
+		}
+		if task.AssignedWorkerID != "" {
+			if s.pushToWorker(task.AssignedWorkerID, protocol.WSTypeSteer, sm) {
+				_ = s.store.MarkSteerDelivered(r.Context(), sm.ID)
+			}
+			s.pushToWorker(task.AssignedWorkerID, protocol.WSTypeWake, map[string]string{"task_id": task.ID})
+		}
+		updated, _ := s.store.GetTask(r.Context(), task.ID)
+		writeJSON(w, http.StatusOK, updated)
+
+	case "reassign", "retry":
+		updated, err := s.store.ReassignTask(r.Context(), task.ID, req.ReassignTags, req.Model)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.Message != "" {
+			_, _ = s.store.EnqueueSteer(r.Context(), task.ID, "", "human", req.Message)
+			_ = s.store.AppendTranscript(r.Context(), task.ID, "human", "steer", req.Message)
+		}
+		s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "human_reassign"})
+		writeJSON(w, http.StatusOK, updated)
+
+	case "approve":
+		merged, err := s.performMerge(r.Context(), task, "squash", false)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, merged)
+
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be one of: answer, steer, reassign, retry, approve"})
+	}
+}
+
+// handleIntegrateTasks combines multiple parallel implementation branches into a single integration task with tests.
+func (s *Server) handleIntegrateTasks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.IntegrateTasksRequest
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(req.TaskIDs) < 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "at least 2 task_ids are required to integrate"})
+		return
+	}
+
+	var branches []string
+	var repo, repoURL, baseBranch string
+	for _, id := range req.TaskIDs {
+		t, err := s.store.GetTask(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unknown task %s: %v", id, err)})
+			return
+		}
+		if t.Branch != "" {
+			branches = append(branches, fmt.Sprintf("%s (branch=%s sha=%s)", t.ID, t.Branch, t.LastCommitSHA))
+		} else {
+			branches = append(branches, fmt.Sprintf("%s (state=%s)", t.ID, t.State))
+		}
+		if repo == "" && t.Repo != "" {
+			repo = t.Repo
+			repoURL = t.RepoURL
+		}
+		if baseBranch == "" && t.BaseBranch != "" {
+			baseBranch = t.BaseBranch
+		}
+	}
+	if req.BaseBranch != "" {
+		baseBranch = req.BaseBranch
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "Integrate parallel tasks: " + strings.Join(req.TaskIDs, ", ")
+	}
+	testCmd := strings.TrimSpace(req.TestCommand)
+	if testCmd == "" {
+		testCmd = "the full project test suite"
+	}
+	prompt := fmt.Sprintf(
+		"Combine and integrate the following parallel implementations onto your workspace branch:\n- %s\n\n"+
+			"Steps:\n1. Fetch origin and merge each task branch cleanly, resolving any conflicts without losing functionality.\n"+
+			"2. Run integrated tests (%s) and verify every check passes.\n"+
+			"3. Commit and push the integrated result so Hydra can verify the exact HEAD commit SHA before merging.",
+		strings.Join(branches, "\n- "), testCmd,
+	)
+
+	dreq := protocol.DispatchTaskRequest{
+		Title:         title,
+		Prompt:        prompt,
+		RequiredTags:  req.RequiredTags,
+		BaseBranch:    baseBranch,
+		Repo:          repo,
+		RepoURL:       repoURL,
+		IntegrationOf: req.TaskIDs,
+		VerifyCommand: strings.TrimSpace(req.TestCommand),
+	}
+	s.applyRepoDefaults(r.Context(), &dreq.Repo, &dreq.RepoURL, &dreq.BaseBranch)
+	s.applyDefaultTags(r.Context(), &dreq.RequiredTags, dreq.Pipeline)
+
+	task, err := s.store.CreateTask(r.Context(), dreq)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.broadcastWS(protocol.WSTypeWake, map[string]string{"task_id": task.ID, "reason": "integration_task"})
+	writeJSON(w, http.StatusCreated, task)
+}
+
 // handleIssueIntake converts a GitHub Issue (from webhook or API) into an orchestrated Hydra task.
 func (s *Server) handleIssueIntake(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
