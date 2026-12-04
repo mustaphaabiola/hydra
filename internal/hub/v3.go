@@ -8,6 +8,8 @@ import (
 	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -121,6 +123,41 @@ func (s *Server) handleProviderHandoff(w http.ResponseWriter, r *http.Request, t
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+func (s *Server) handleFileCollisions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	collisions, err := s.store.DetectFileCollisions(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"collisions": collisions})
+}
+
+func (s *Server) handleKnowledgeDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	rawKey := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/vibe/knowledge/"), "/")
+	key, err := url.PathUnescape(rawKey)
+	if err != nil || strings.TrimSpace(key) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "knowledge key is required"})
+		return
+	}
+	if err := s.store.DeleteKnowledge(r.Context(), key); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) notifySSE(event string) {
