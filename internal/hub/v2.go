@@ -8,11 +8,57 @@ import (
 	"github.com/mustaphaabiola/hydra/internal/github"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"github.com/mustaphaabiola/hydra/internal/store"
+	"github.com/mustaphaabiola/hydra/internal/vibe"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func (s *Server) buildVibeSnapshot(ctx context.Context) vibe.Snapshot {
+	rc, _ := s.store.GetRuntimeConfig(ctx)
+	if rc.Repo == "" {
+		rc.Repo = s.cfg.DefaultRepo
+	}
+	workers, _ := s.store.ListWorkers(ctx)
+	tasks, _ := s.store.ListTasks(ctx)
+	res, _ := s.store.ListFileReservations(ctx)
+	cols, _ := s.store.DetectFileCollisions(ctx)
+	msgs, _ := s.store.ListPeerMessages(ctx, "", false, 30)
+	know, _ := s.store.ListKnowledge(ctx)
+	events, _ := s.store.ListWorkerEvents(ctx, "", 50)
+	inbox := s.buildInterventionInbox(ctx)
+	return vibe.Snapshot{
+		GeneratedAt:  time.Now().UTC(),
+		Config:       rc,
+		Workers:      workers,
+		Tasks:        tasks,
+		Reservations: res,
+		Collisions:   cols,
+		Messages:     msgs,
+		Knowledge:    know,
+		WorkerEvents: events,
+		Inbox:        inbox,
+	}
+}
+
+func (s *Server) handleVibeSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildVibeSnapshot(r.Context()))
+}
+
+func (s *Server) handleVibeAgentsMD(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(vibe.RenderMinifiedAgentsMD(s.buildVibeSnapshot(r.Context()))))
+}
 
 func (s *Server) handleFileReservations(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
