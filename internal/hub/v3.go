@@ -5,13 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 )
+
+func (s *Server) registerV3Routes(mux *http.ServeMux) {
+	mux.Handle("/api/v1/vibe/collisions", s.requireAuth(http.HandlerFunc(s.handleFileCollisions)))
+	mux.Handle("/api/v1/vibe/knowledge/", s.requireAuth(http.HandlerFunc(s.handleKnowledgeDelete)))
+	mux.Handle("/api/v1/routing/capacity", s.requireAuth(http.HandlerFunc(s.handleRoutingCapacity)))
+	mux.Handle("/api/v1/routing/recommend", s.requireAuth(http.HandlerFunc(s.handleRoutingRecommend)))
+	mux.Handle("/api/v1/inbox", s.requireAuth(http.HandlerFunc(s.handleInterventionInbox)))
+	mux.Handle("/api/v1/events/stream", s.requireAuth(http.HandlerFunc(s.handleEventStream)))
+}
+
+// --- Priority 1: Task Checkpoints ---
 
 func (s *Server) handleTaskCheckpoints(w http.ResponseWriter, r *http.Request, taskID string) {
 	switch r.Method {
@@ -43,6 +55,8 @@ func (s *Server) handleTaskCheckpoints(w http.ResponseWriter, r *http.Request, t
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
 }
+
+// --- Priority 3: Provider-Independent Conversation Handoffs ---
 
 func (s *Server) buildHandoffPacket(ctx context.Context, task *protocol.Task, fromProvider, note string, toTags []string, toModel string) protocol.HandoffPacket {
 	transcript, _ := s.store.ListTranscript(ctx, task.ID)
@@ -125,6 +139,8 @@ func (s *Server) handleProviderHandoff(w http.ResponseWriter, r *http.Request, t
 	}
 }
 
+// --- Priority 5: Active File Collision Detection ---
+
 func (s *Server) handleFileCollisions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -137,6 +153,8 @@ func (s *Server) handleFileCollisions(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"collisions": collisions})
 }
+
+// --- Priority 6: Knowledge / ADR Delete ---
 
 func (s *Server) handleKnowledgeDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
@@ -159,6 +177,8 @@ func (s *Server) handleKnowledgeDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
+// --- Priority 7: Subscription Capacity, Token Telemetry & Intelligent Routing ---
 
 func (s *Server) handleRoutingCapacity(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -220,6 +240,111 @@ func (s *Server) handleRoutingRecommend(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recommendations": recs})
+}
+
+// --- Priority 8: Intervention Inbox & Live SSE Stream ---
+
+func (s *Server) buildInterventionInbox(ctx context.Context) []protocol.InboxItem {
+	tasks, _ := s.store.ListTasks(ctx)
+	collisions, _ := s.store.DetectFileCollisions(ctx)
+	collByTask := make(map[string][]protocol.FileCollision)
+	for _, c := range collisions {
+		collByTask[c.TaskA] = append(collByTask[c.TaskA], c)
+		collByTask[c.TaskB] = append(collByTask[c.TaskB], c)
+	}
+
+	items := []protocol.InboxItem{}
+	for _, t := range tasks {
+		if t.State == protocol.TaskStateMerged || t.State == protocol.TaskStateCancelled {
+			continue
+		}
+		switch {
+		case t.State == protocol.TaskStateNeedsInput:
+			cat := "needs_input"
+			reason := nonEmpty(t.LastError, t.Summary)
+			if strings.Contains(strings.ToLower(reason), "checkpoint push failed") || strings.Contains(strings.ToLower(t.Summary), "checkpoint push failed") {
+				cat = "checkpoint_failed"
+			} else if t.MaxReviewRounds > 0 && t.ReviewRounds >= t.MaxReviewRounds {
+				cat = "review_limit"
+			} else if t.MaxCIFixAttempts > 0 && t.CIFixAttempts >= t.MaxCIFixAttempts {
+				cat = "ci_limit"
+			}
+			items = append(items, protocol.InboxItem{
+				TaskID:           t.ID,
+				Title:            t.Title,
+				Severity:         "critical",
+				Category:         cat,
+				State:            t.State,
+				Reason:           reason,
+				AssignedWorkerID: t.AssignedWorkerID,
+				PRURL:            t.PRURL,
+				SuggestedActions: []string{"answer", "reassign", "retry"},
+				UpdatedAt:        t.UpdatedAt,
+			})
+		case t.State == protocol.TaskStateFailed:
+			items = append(items, protocol.InboxItem{
+				TaskID:           t.ID,
+				Title:            t.Title,
+				Severity:         "critical",
+				Category:         "failed",
+				State:            t.State,
+				Reason:           nonEmpty(t.LastError, "task failed"),
+				AssignedWorkerID: t.AssignedWorkerID,
+				PRURL:            t.PRURL,
+				SuggestedActions: []string{"retry", "reassign"},
+				UpdatedAt:        t.UpdatedAt,
+			})
+		case t.NeedsRebase:
+			items = append(items, protocol.InboxItem{
+				TaskID:           t.ID,
+				Title:            t.Title,
+				Severity:         "high",
+				Category:         "merge_conflict",
+				State:            t.State,
+				Reason:           "PR has merge conflicts and needs rebase onto " + t.BaseBranch,
+				AssignedWorkerID: t.AssignedWorkerID,
+				PRURL:            t.PRURL,
+				SuggestedActions: []string{"steer", "retry"},
+				UpdatedAt:        t.UpdatedAt,
+			})
+		case len(collByTask[t.ID]) > 0:
+			items = append(items, protocol.InboxItem{
+				TaskID:           t.ID,
+				Title:            t.Title,
+				Severity:         "high",
+				Category:         "file_collision",
+				State:            t.State,
+				Reason:           collByTask[t.ID][0].Detail,
+				AssignedWorkerID: t.AssignedWorkerID,
+				PRURL:            t.PRURL,
+				SuggestedActions: []string{"steer", "reassign"},
+				UpdatedAt:        t.UpdatedAt,
+			})
+		case t.State == protocol.TaskStateApproved:
+			items = append(items, protocol.InboxItem{
+				TaskID:           t.ID,
+				Title:            t.Title,
+				Severity:         "medium",
+				Category:         "awaiting_merge",
+				State:            t.State,
+				Reason:           "CI green and ready for final approval/merge",
+				AssignedWorkerID: t.AssignedWorkerID,
+				PRURL:            t.PRURL,
+				SuggestedActions: []string{"approve"},
+				UpdatedAt:        t.UpdatedAt,
+			})
+		}
+	}
+	return items
+}
+
+func (s *Server) handleInterventionInbox(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	items := s.buildInterventionInbox(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(items), "items": items})
 }
 
 func (s *Server) notifySSE(event string) {
