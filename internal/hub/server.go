@@ -9,17 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/gorilla/websocket"
-	"github.com/mustaphaabiola/hydra/internal/buildinfo"
-	"github.com/mustaphaabiola/hydra/internal/github"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
 	"io"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/github"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 )
 
 type Config struct {
@@ -89,6 +90,9 @@ func NewServer(st *store.Store, cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/webhooks/github", s.handleGitHubWebhook)
+
+	// Authenticated endpoints (FR-22).
 	mux.Handle("/ws", s.requireAuth(http.HandlerFunc(s.handleWS)))
 	mux.Handle("/api/v1/workers", s.requireAuth(http.HandlerFunc(s.handleWorkers)))
 	mux.Handle("/api/v1/workers/register", s.requireAuth(http.HandlerFunc(s.handleRegisterWorker)))
@@ -98,8 +102,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/tasks", s.requireAuth(http.HandlerFunc(s.handleTasks)))
 	mux.Handle("/api/v1/dags", s.requireAuth(http.HandlerFunc(s.handleDAGs)))
 	mux.Handle("/api/v1/tasks/claim", s.requireAuth(http.HandlerFunc(s.handleClaimTask)))
+	mux.Handle("/api/v1/tasks/", s.requireAuth(http.HandlerFunc(s.handleTaskSubroutes)))
 	mux.Handle("/api/v1/steers/ack", s.requireAuth(http.HandlerFunc(s.handleAckSteer)))
-	mux.HandleFunc("/webhooks/github", s.handleGitHubWebhook)
+	s.registerV2Routes(mux)
 	return mux
 }
 
@@ -142,6 +147,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"time":    time.Now().UTC(),
 	})
 }
+
+// --- WebSocket Control Channel (FR-18, FR-21, FR-23) ---
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	workerID := r.URL.Query().Get("worker_id")
@@ -205,6 +212,8 @@ func (s *Server) pushToWorker(workerID string, msgType protocol.WSMessageType, p
 	}
 	return true
 }
+
+// --- Workers ---
 
 func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -339,6 +348,8 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		CancelTask:     cancelTask,
 	})
 }
+
+// --- Tasks ---
 
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -514,6 +525,65 @@ func (s *Server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
 		Transcript:    transcript,
 		Model:         resolvedModel,
 	})
+}
+
+func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "task id required"})
+		return
+	}
+	taskID := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	switch action {
+	case "":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		task, err := s.store.GetTask(r.Context(), taskID)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, task)
+	case "events":
+		events, err := s.store.ListTaskEvents(r.Context(), taskID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	case "signal":
+		s.handleTaskSignal(w, r, taskID)
+	case "steer":
+		s.handleSteerTask(w, r, taskID)
+	case "cancel":
+		s.handleCancelTask(w, r, taskID)
+	case "approve-merge":
+		s.handleApproveMerge(w, r, taskID)
+	case "handoff":
+		s.handleHandoffNote(w, r, taskID)
+	case "handoff-provider":
+		s.handleProviderHandoff(w, r, taskID)
+	case "checkpoints":
+		s.handleTaskCheckpoints(w, r, taskID)
+	case "transcript":
+		s.handleTaskTranscript(w, r, taskID)
+	case "intervene":
+		s.handleInterveneTask(w, r, taskID)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown task action"})
+	}
 }
 
 func (s *Server) handleTaskSignal(w http.ResponseWriter, r *http.Request, taskID string) {
@@ -895,6 +965,8 @@ func (s *Server) advancePastReview(ctx context.Context, task *protocol.Task, act
 	}
 	return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, actor, "review approved")
 }
+
+// --- Steering, Cancel, Merge, Handoff ---
 
 func (s *Server) handleSteerTask(w http.ResponseWriter, r *http.Request, taskID string) {
 	if r.Method != http.MethodPost {

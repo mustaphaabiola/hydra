@@ -5,15 +5,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/github"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
-	"github.com/mustaphaabiola/hydra/internal/vibe"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/github"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
+	"github.com/mustaphaabiola/hydra/internal/vibe"
 )
+
+func (s *Server) registerV2Routes(mux *http.ServeMux) {
+	mux.HandleFunc("/", s.handleDashboard)
+	mux.Handle("/api/v1/vibe/snapshot", s.requireAuth(http.HandlerFunc(s.handleVibeSnapshot)))
+	mux.Handle("/api/v1/vibe/agents.md", s.requireAuth(http.HandlerFunc(s.handleVibeAgentsMD)))
+	mux.Handle("/api/v1/vibe/reservations", s.requireAuth(http.HandlerFunc(s.handleFileReservations)))
+	mux.Handle("/api/v1/vibe/messages", s.requireAuth(http.HandlerFunc(s.handlePeerMessages)))
+	mux.Handle("/api/v1/vibe/messages/", s.requireAuth(http.HandlerFunc(s.handlePeerMessageAck)))
+	mux.Handle("/api/v1/vibe/knowledge", s.requireAuth(http.HandlerFunc(s.handleKnowledge)))
+	mux.Handle("/api/v1/worker-events", s.requireAuth(http.HandlerFunc(s.handleWorkerEvents)))
+	mux.Handle("/api/v1/integrations", s.requireAuth(http.HandlerFunc(s.handleIntegrateTasks)))
+	mux.Handle("/api/v1/intake/issue", s.requireAuth(http.HandlerFunc(s.handleIssueIntake)))
+	mux.Handle("/api/v1/workflows", s.requireAuth(http.HandlerFunc(s.handleWorkflows)))
+	mux.Handle("/api/v1/workflows/", s.requireAuth(http.HandlerFunc(s.handleWorkflowDelete)))
+	s.registerV3Routes(mux)
+}
 
 func (s *Server) buildVibeSnapshot(ctx context.Context) vibe.Snapshot {
 	rc, _ := s.store.GetRuntimeConfig(ctx)
