@@ -160,6 +160,68 @@ func (s *Server) handleKnowledgeDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleRoutingCapacity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	rc, _ := s.store.GetRuntimeConfig(r.Context())
+	workers, _ := s.store.ListWorkers(r.Context())
+
+	var totalIn, totalOut int64
+	var totalSpend float64
+	onlineCount, busyCount, cooldownCount := 0, 0, 0
+	for _, wkr := range workers {
+		totalIn += wkr.InputTokens
+		totalOut += wkr.OutputTokens
+		totalSpend += wkr.SpentUSD
+		switch wkr.Status {
+		case protocol.WorkerStatusOnline:
+			onlineCount++
+		case protocol.WorkerStatusBusy:
+			busyCount++
+		case protocol.WorkerStatusCooldown:
+			cooldownCount++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routing_policy": rc.RoutingPolicy,
+		"global": map[string]any{
+			"spent_usd":     rc.SpentUSD,
+			"max_spend_usd": rc.MaxSpendUSD,
+			"input_tokens":  rc.InputTokens,
+			"output_tokens": rc.OutputTokens,
+			"total_tokens":  rc.InputTokens + rc.OutputTokens,
+			"max_tokens":    rc.MaxTokens,
+		},
+		"fleet": map[string]any{
+			"total_workers":  len(workers),
+			"online":         onlineCount,
+			"busy":           busyCount,
+			"cooldown":       cooldownCount,
+			"worker_spend":   totalSpend,
+			"worker_in_tok":  totalIn,
+			"worker_out_tok": totalOut,
+		},
+		"workers": workers,
+	})
+}
+
+func (s *Server) handleRoutingRecommend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req protocol.RoutingRecommendRequest
+	_ = readJSON(r, &req)
+	recs, err := s.store.RecommendWorkers(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recommendations": recs})
+}
+
 func (s *Server) notifySSE(event string) {
 	s.sseMu.RLock()
 	defer s.sseMu.RUnlock()
