@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/mustaphaabiola/hydra/internal/github"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/github"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 )
 
 type fakeGitHub struct {
@@ -290,5 +292,61 @@ func TestHostTargetingDefaultTagsAndPauseResume(t *testing.T) {
 	r.Body.Close()
 	if len(rcCleared.DefaultTags) != 0 {
 		t.Fatalf("expected cleared default_tags, got %v", rcCleared.DefaultTags)
+	}
+}
+
+func TestRepoLessTaskSubmission(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/hub.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// No DefaultRepo configured on Hub.
+	srv := NewServer(st, Config{AuthToken: "secret-token"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	r := doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/workers/register", protocol.RegisterWorkerRequest{
+		WorkerID:      "prime-claude",
+		Hostname:      "prime",
+		SupportedCLIs: []string{"claude"},
+		Tags:          []string{"claude", "prime"},
+	})
+	r.Body.Close()
+
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks", protocol.DispatchTaskRequest{
+		Title:        "Say hello",
+		Prompt:       "Reply with hello world",
+		RequiredTags: []string{"claude", "prime"},
+	})
+	var task protocol.Task
+	_ = json.NewDecoder(r.Body).Decode(&task)
+	r.Body.Close()
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("dispatch repo-less task: %d", r.StatusCode)
+	}
+	if task.ID == "" || strings.HasPrefix(task.ID, "task-") {
+		t.Fatalf("expected mythic human-friendly task ID, got %q", task.ID)
+	}
+
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks/claim", protocol.ClaimTaskRequest{WorkerID: "prime-claude"})
+	var claim protocol.ClaimTaskResponse
+	_ = json.NewDecoder(r.Body).Decode(&claim)
+	r.Body.Close()
+	if claim.Task == nil || claim.Task.ID != task.ID {
+		t.Fatalf("expected prime-claude to claim repo-less task")
+	}
+
+	// Submit without commit_sha -> should succeed and transition to APPROVED with response in summary.
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks/"+task.ID+"/signal", protocol.WorkerSignalRequest{
+		WorkerID: "prime-claude",
+		Signal:   protocol.SignalSubmitted,
+		Message:  "hello world",
+	})
+	_ = json.NewDecoder(r.Body).Decode(&task)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || task.State != protocol.TaskStateApproved || task.Summary != "hello world" {
+		t.Fatalf("expected APPROVED repo-less task with summary 'hello world', got status=%d state=%s summary=%q", r.StatusCode, task.State, task.Summary)
 	}
 }
