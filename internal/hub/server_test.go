@@ -179,3 +179,116 @@ func TestHubPipelineAndAuth(t *testing.T) {
 		t.Fatalf("expected MERGED after review approval, got state=%s merged=%v", task.State, gh.merged)
 	}
 }
+
+func TestHostTargetingDefaultTagsAndPauseResume(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/hub.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	srv := NewServer(st, Config{AuthToken: "secret-token", DefaultRepo: "org/app"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Register agy on alice and agy + codex on bob.
+	for _, w := range []protocol.RegisterWorkerRequest{
+		{WorkerID: "alice-agy", Hostname: "alice.local", SupportedCLIs: []string{"agy"}, Tags: []string{"agy", "alice"}},
+		{WorkerID: "bob-agy", Hostname: "bob.local", SupportedCLIs: []string{"agy"}, Tags: []string{"agy", "bob"}},
+		{WorkerID: "bob-codex", Hostname: "bob.local", SupportedCLIs: []string{"codex"}, Tags: []string{"codex", "bob"}},
+	} {
+		r := doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/workers/register", w)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("register %s: %d", w.WorkerID, r.StatusCode)
+		}
+	}
+
+	// Set default_tags to ["agy", "alice"] (i.e. "agy on alice").
+	r := doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/config", map[string]any{
+		"default_tags": []string{"agy", "alice"},
+	})
+	var rc protocol.RuntimeConfig
+	_ = json.NewDecoder(r.Body).Decode(&rc)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || len(rc.DefaultTags) != 2 {
+		t.Fatalf("set default_tags failed: status=%d cfg=%+v", r.StatusCode, rc)
+	}
+
+	// Dispatch an untagged task -> should inherit ["agy", "alice"].
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks", protocol.DispatchTaskRequest{
+		Title:  "Alice task",
+		Prompt: "Run on alice",
+	})
+	var task protocol.Task
+	_ = json.NewDecoder(r.Body).Decode(&task)
+	r.Body.Close()
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("dispatch task: %d", r.StatusCode)
+	}
+
+	// bob-agy and bob-codex must NOT claim it.
+	for _, wid := range []string{"bob-agy", "bob-codex"} {
+		r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks/claim", protocol.ClaimTaskRequest{WorkerID: wid})
+		var claim protocol.ClaimTaskResponse
+		_ = json.NewDecoder(r.Body).Decode(&claim)
+		r.Body.Close()
+		if claim.Task != nil {
+			t.Fatalf("%s should not have claimed alice task", wid)
+		}
+	}
+
+	// Pause alice-agy -> even alice-agy must NOT claim while paused.
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/workers/alice-agy/pause", nil)
+	var w protocol.Worker
+	_ = json.NewDecoder(r.Body).Decode(&w)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || w.Status != protocol.WorkerStatusPaused {
+		t.Fatalf("pause alice-agy failed: status=%d worker=%+v", r.StatusCode, w)
+	}
+
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks/claim", protocol.ClaimTaskRequest{WorkerID: "alice-agy"})
+	var claim protocol.ClaimTaskResponse
+	_ = json.NewDecoder(r.Body).Decode(&claim)
+	r.Body.Close()
+	if claim.Task != nil {
+		t.Fatalf("paused alice-agy should not claim task")
+	}
+
+	// Resume alice-agy -> now it claims the task.
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/workers/alice-agy/resume", nil)
+	_ = json.NewDecoder(r.Body).Decode(&w)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || w.Status != protocol.WorkerStatusOnline {
+		t.Fatalf("resume alice-agy failed: status=%d worker=%+v", r.StatusCode, w)
+	}
+
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/tasks/claim", protocol.ClaimTaskRequest{WorkerID: "alice-agy"})
+	_ = json.NewDecoder(r.Body).Decode(&claim)
+	r.Body.Close()
+	if claim.Task == nil || claim.Task.ID != task.ID {
+		t.Fatalf("resumed alice-agy should claim task %s, got %+v", task.ID, claim.Task)
+	}
+
+	// Updating repo alone must preserve default_tags.
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/config", map[string]any{
+		"repo": "org/other-app",
+	})
+	var rcRepo protocol.RuntimeConfig
+	_ = json.NewDecoder(r.Body).Decode(&rcRepo)
+	r.Body.Close()
+	if rcRepo.Repo != "org/other-app" || len(rcRepo.DefaultTags) != 2 {
+		t.Fatalf("updating repo should preserve default_tags, got %+v", rcRepo)
+	}
+
+	// Clearing default_tags with [] allows any online worker to claim untagged tasks.
+	r = doReq(t, ts.URL, "secret-token", http.MethodPost, "/api/v1/config", map[string]any{
+		"default_tags": []string{},
+	})
+	var rcCleared protocol.RuntimeConfig
+	_ = json.NewDecoder(r.Body).Decode(&rcCleared)
+	r.Body.Close()
+	if len(rcCleared.DefaultTags) != 0 {
+		t.Fatalf("expected cleared default_tags, got %v", rcCleared.DefaultTags)
+	}
+}
