@@ -3,13 +3,14 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"github.com/mustaphaabiola/hydra/internal/github"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/mustaphaabiola/hydra/internal/github"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 )
 
 type fakeV2GitHub struct {
@@ -215,5 +216,99 @@ func TestV2FallbackTranscriptSpendReservationsAndWorkflows(t *testing.T) {
 	r.Body.Close()
 	if r.StatusCode != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 Payment Required when budget exceeded, got %d", r.StatusCode)
+	}
+}
+
+func TestPeerMessageSourceWakeAndWorkerEvents(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/hub.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	srv := NewServer(st, Config{AuthToken: "tok", DefaultRepo: "org/app"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. MCP client spoofing from="prime-agy" with wake=true while worker has no WS.
+	body := `{"from":"prime-agy","to":"prime-agy","body":"hello","wake":true}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/vibe/messages", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hydra-Client", "mcp")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post mcp peer msg: %v", err)
+	}
+	var mcpOut struct {
+		Message protocol.PeerMessage `json:"message"`
+		Woken   bool                 `json:"woken"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&mcpOut)
+	resp.Body.Close()
+	if mcpOut.Message.Source != "mcp" || !mcpOut.Message.WakeRequested || mcpOut.Message.Woken || mcpOut.Woken {
+		t.Fatalf("unexpected mcp message metadata: %+v woken=%v", mcpOut.Message, mcpOut.Woken)
+	}
+
+	// 2. Worker-originated reply with X-Hydra-Worker-ID header gets source="worker".
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/vibe/messages", strings.NewReader(`{"from":"prime-agy","to":"user","body":"real reply"}`))
+	req2.Header.Set("Authorization", "Bearer tok")
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Hydra-Worker-ID", "prime-agy")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("post worker peer msg: %v", err)
+	}
+	var workerOut struct {
+		Message protocol.PeerMessage `json:"message"`
+	}
+	_ = json.NewDecoder(resp2.Body).Decode(&workerOut)
+	resp2.Body.Close()
+	if workerOut.Message.Source != "worker" || workerOut.Message.WakeRequested {
+		t.Fatalf("unexpected worker message metadata: %+v", workerOut.Message)
+	}
+
+	// 3. Listing peer messages returns persisted source and wake flags.
+	r := doReq(t, ts.URL, "tok", http.MethodGet, "/api/v1/vibe/messages", nil)
+	var listOut struct {
+		Messages []protocol.PeerMessage `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&listOut)
+	r.Body.Close()
+	if len(listOut.Messages) < 2 {
+		t.Fatalf("expected >=2 peer messages, got %d", len(listOut.Messages))
+	}
+	if listOut.Messages[0].Source != "worker" || listOut.Messages[1].Source != "mcp" || !listOut.Messages[1].WakeRequested {
+		t.Fatalf("persisted source/wake mismatch: %+v", listOut.Messages)
+	}
+
+	// 4. Worker diagnostic events round-trip and appear in /api/v1/worker-events and .vibe/snapshot.
+	r = doReq(t, ts.URL, "tok", http.MethodPost, "/api/v1/workers/prime-agy/events", protocol.RecordWorkerEventRequest{
+		Kind:    "peer_driver_error",
+		TaskID:  "peer-1",
+		Message: "driver exited with status 1",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for worker event, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, ts.URL, "tok", http.MethodGet, "/api/v1/worker-events?worker_id=prime-agy&limit=10", nil)
+	var evOut struct {
+		Events []protocol.WorkerEvent `json:"events"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&evOut)
+	r.Body.Close()
+	if len(evOut.Events) != 1 || evOut.Events[0].Kind != "peer_driver_error" || evOut.Events[0].TaskID != "peer-1" {
+		t.Fatalf("unexpected worker events: %+v", evOut.Events)
+	}
+
+	r = doReq(t, ts.URL, "tok", http.MethodGet, "/api/v1/vibe/snapshot", nil)
+	var snap struct {
+		WorkerEvents []protocol.WorkerEvent `json:"worker_events"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&snap)
+	r.Body.Close()
+	if len(snap.WorkerEvents) != 1 || snap.WorkerEvents[0].Kind != "peer_driver_error" {
+		t.Fatalf("expected worker_events in .vibe snapshot, got %+v", snap.WorkerEvents)
 	}
 }
