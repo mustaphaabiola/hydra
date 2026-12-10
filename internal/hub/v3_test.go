@@ -3,12 +3,13 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/store"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/store"
 )
 
 func TestV3AllEightCapabilities(t *testing.T) {
@@ -363,5 +364,33 @@ func TestV3AllEightCapabilities(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(htmlBuf.String(), "Intervention Inbox") || !strings.Contains(htmlBuf.String(), "/api/v1/events/stream") {
 		t.Fatalf("dashboard missing Intervention Inbox or SSE hook")
+	}
+}
+
+func TestPerformMergeRejectsPhantomMerge(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/hub.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Hub with no GitHub client configured.
+	srv := NewServer(st, Config{AuthToken: "tok"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	r := doReq(t, ts.URL, "tok", http.MethodPost, "/api/v1/tasks", protocol.DispatchTaskRequest{
+		Title:  "No PR task",
+		Prompt: "do work",
+	})
+	var task protocol.Task
+	_ = json.NewDecoder(r.Body).Decode(&task)
+	r.Body.Close()
+
+	// Without force, approve-merge MUST reject with 409 instead of phantom-merging.
+	r = doReq(t, ts.URL, "tok", http.MethodPost, "/api/v1/tasks/"+task.ID+"/approve-merge", protocol.ApproveMergeRequest{})
+	r.Body.Close()
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on phantom merge without GitHub/PR, got %d", r.StatusCode)
 	}
 }
