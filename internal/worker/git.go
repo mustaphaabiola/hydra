@@ -1,0 +1,102 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// GitWorkspace manages isolated per-task checkouts and branch-per-task pushing (FR-12).
+type GitWorkspace struct {
+	RepoURL string
+	WorkDir string
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(out.String()), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// Prepare checks out the task's isolated branch `agent/<worker-id>/<task-id>` or resumes an existing task branch (FR-12).
+// Uses task.RepoURL (or derives from task.Repo) so workers don't need a hardcoded repo at startup.
+func (g *GitWorkspace) Prepare(ctx context.Context, workerID string, task *protocol.Task) (workspacePath string, branch string, err error) {
+	repoURL := g.RepoURL
+	if repoURL == "" {
+		if task.RepoURL != "" {
+			repoURL = task.RepoURL
+		} else if task.Repo != "" {
+			repoURL = "https://github.com/" + strings.Trim(task.Repo, "/") + ".git"
+		}
+	}
+	if repoURL == "" {
+		// Repo-less scratch task (e.g. Q&A, research, ping): run in an isolated scratch dir with no git clone/push.
+		wsPath := filepath.Join(g.WorkDir, "scratch", task.ID)
+		if err := os.MkdirAll(wsPath, 0o755); err != nil {
+			return "", "", err
+		}
+		return wsPath, "", nil
+	}
+
+	repoSlug := "default"
+	if task.Repo != "" {
+		repoSlug = strings.ReplaceAll(strings.Trim(task.Repo, "/"), "/", "_")
+	}
+	baseDir := filepath.Join(g.WorkDir, repoSlug)
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return "", "", err
+	}
+
+	wsPath := filepath.Join(baseDir, task.ID)
+	if _, statErr := os.Stat(filepath.Join(wsPath, ".git")); statErr != nil {
+		if _, err := runGit(ctx, baseDir, "clone", repoURL, wsPath); err != nil {
+			return "", "", err
+		}
+		_, _ = runGit(ctx, wsPath, "config", "user.name", "hydra-"+workerID)
+		_, _ = runGit(ctx, wsPath, "config", "user.email", workerID+"@hydra.local")
+	} else {
+		if _, err := runGit(ctx, wsPath, "fetch", "origin", "--prune"); err != nil {
+			return "", "", err
+		}
+	}
+
+	baseBranch := task.BaseBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+
+	branch = task.Branch
+	if branch == "" {
+		branch = fmt.Sprintf("agent/%s/%s", workerID, task.ID)
+	}
+
+	// Check if branch already exists on origin (failover, feedback, or review stage).
+	_, remoteErr := runGit(ctx, wsPath, "rev-parse", "--verify", "refs/remotes/origin/"+branch)
+	if remoteErr == nil {
+		if _, err := runGit(ctx, wsPath, "checkout", "-B", branch, "origin/"+branch); err != nil {
+			return "", "", err
+		}
+	} else {
+		// Create fresh branch from latest origin/<base_branch>.
+		if _, err := runGit(ctx, wsPath, "checkout", "-B", branch, "origin/"+baseBranch); err != nil {
+			// Fallback to local baseBranch if origin/<baseBranch> doesn't exist yet.
+			if _, err2 := runGit(ctx, wsPath, "checkout", "-B", branch, baseBranch); err2 != nil {
+				return "", "", err
+			}
+		}
+	}
+
+	return wsPath, branch, nil
+}
