@@ -100,3 +100,49 @@ func (g *GitWorkspace) Prepare(ctx context.Context, workerID string, task *proto
 
 	return wsPath, branch, nil
 }
+
+// DiffSummary returns a compact diff stat against origin/<baseBranch> for reviewer context.
+func (g *GitWorkspace) DiffSummary(ctx context.Context, wsPath, baseBranch string) string {
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	out, err := runGit(ctx, wsPath, "diff", "--stat", "origin/"+baseBranch+"...HEAD")
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+// ChangedFiles returns the list of files modified relative to origin/<baseBranch> (plus any dirty files).
+func (g *GitWorkspace) ChangedFiles(ctx context.Context, wsPath, baseBranch string) []string {
+	if wsPath == "" {
+		return nil
+	}
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addLines := func(raw string) {
+		for _, line := range strings.Split(raw, "\n") {
+			f := strings.TrimSpace(line)
+			if f == "" || f == ".vibe" || strings.HasPrefix(f, ".vibe/") {
+				continue
+			}
+			if !seen[f] {
+				seen[f] = true
+				out = append(out, f)
+			}
+		}
+	}
+	if diff, err := runGit(ctx, wsPath, "diff", "--name-only", "origin/"+baseBranch+"...HEAD"); err == nil {
+		addLines(diff)
+	}
+	if dirty, err := runGit(ctx, wsPath, "diff", "--name-only"); err == nil {
+		addLines(dirty)
+	}
+	if untracked, err := runGit(ctx, wsPath, "ls-files", "--others", "--exclude-standard"); err == nil {
+		addLines(untracked)
+	}
+	return out
+}
