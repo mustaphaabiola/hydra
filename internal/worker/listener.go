@@ -8,9 +8,11 @@ import (
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
 	"github.com/mustaphaabiola/hydra/internal/driver"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/vibe"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -87,6 +89,16 @@ func NewListener(cfg Config) *Listener {
 		peerWakeCh: make(chan int64, 32),
 		cancelCh:   make(chan string, 8),
 		wakeCh:     make(chan struct{}, 4),
+	}
+}
+
+func (l *Listener) syncVibe(ctx context.Context, rootDir string, taskID string, transcript []protocol.TranscriptEntry) {
+	var snap vibe.Snapshot
+	if _, err := l.doJSON(ctx, http.MethodGet, "/api/v1/vibe/snapshot", nil, &snap); err == nil {
+		_, _ = vibe.Sync(rootDir, snap)
+	}
+	if taskID != "" && len(transcript) > 0 {
+		_ = vibe.WriteTranscript(rootDir, taskID, transcript)
 	}
 }
 
@@ -174,9 +186,62 @@ func (l *Listener) ackPeerMessage(ctx context.Context, msgID int64) {
 	}, nil)
 }
 
+func (l *Listener) runHeartbeat(ctx context.Context) {
+	ticker := time.NewTicker(l.cfg.HeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			l.activeMu.Lock()
+			tid := l.activeTask
+			l.activeMu.Unlock()
+
+			var resp protocol.HeartbeatResponse
+			if status, err := l.doJSON(ctx, http.MethodPost, "/api/v1/workers/heartbeat", protocol.HeartbeatRequest{
+				WorkerID: l.cfg.WorkerID,
+				TaskID:   tid,
+			}, &resp); err != nil {
+				if status == http.StatusNotFound {
+					_ = l.register(ctx)
+				}
+				continue
+			}
+			if resp.CancelTask && tid != "" {
+				select {
+				case l.cancelCh <- tid:
+				default:
+				}
+			}
+			for _, sm := range resp.PendingSteers {
+				select {
+				case l.steerCh <- sm:
+				default:
+				}
+			}
+		}
+	}
+}
+
 func (l *Listener) newDriver() driver.Driver {
 	if l.cfg.DriverFactory != nil {
 		return l.cfg.DriverFactory()
 	}
 	return driver.New(l.cfg.CLI, l.cfg.Binary, l.cfg.ExtraArgs)
+}
+
+func (l *Listener) emitEvent(ctx context.Context, kind, taskID, message string) {
+	if l.cfg.WorkerID == "" || kind == "" {
+		return
+	}
+	go func() {
+		evCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = l.doJSON(evCtx, http.MethodPost, "/api/v1/workers/"+url.PathEscape(l.cfg.WorkerID)+"/events", protocol.RecordWorkerEventRequest{
+			Kind:    kind,
+			TaskID:  taskID,
+			Message: message,
+		}, nil)
+	}()
 }
