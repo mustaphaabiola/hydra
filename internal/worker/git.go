@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/mustaphaabiola/hydra/internal/protocol"
 )
 
 // GitWorkspace manages isolated per-task checkouts and branch-per-task pushing (FR-12).
@@ -145,4 +146,37 @@ func (g *GitWorkspace) ChangedFiles(ctx context.Context, wsPath, baseBranch stri
 		addLines(untracked)
 	}
 	return out
+}
+
+// CommitAndPush commits any dirty changes, pushes the branch to origin, and returns the verified commit SHA (FR-11, NFR-03).
+func (g *GitWorkspace) CommitAndPush(ctx context.Context, wsPath, branch, commitMsg string) (string, error) {
+	status, err := runGit(ctx, wsPath, "status", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	if status != "" {
+		if _, err := runGit(ctx, wsPath, "add", "-A", "--", ".", ":!.vibe", ":!.vibe/**"); err != nil {
+			// Fallback if older git or no tracked files matched pathspec exclusion.
+			_, _ = runGit(ctx, wsPath, "add", "-A")
+			_, _ = runGit(ctx, wsPath, "reset", "HEAD", "--", ".vibe")
+		}
+		staged, _ := runGit(ctx, wsPath, "diff", "--cached", "--name-only")
+		if staged != "" {
+			if commitMsg == "" {
+				commitMsg = "hydra: checkpoint work"
+			}
+			if _, err := runGit(ctx, wsPath, "commit", "-m", commitMsg); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	sha, err := runGit(ctx, wsPath, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if _, err := runGit(ctx, wsPath, "push", "-u", "origin", "HEAD:refs/heads/"+branch); err != nil {
+		return "", err
+	}
+	return sha, nil
 }
