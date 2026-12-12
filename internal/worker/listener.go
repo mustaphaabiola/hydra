@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -330,6 +331,444 @@ func (l *Listener) newDriver() driver.Driver {
 		return l.cfg.DriverFactory()
 	}
 	return driver.New(l.cfg.CLI, l.cfg.Binary, l.cfg.ExtraArgs)
+}
+
+func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initialSteers []protocol.SteerMessage, transcript []protocol.TranscriptEntry, claimedModel string) {
+	stageKind := protocol.StageImplement
+	if st := task.ActiveStage(); st != nil {
+		stageKind = st.Kind
+	}
+
+	l.log.Printf("worker %s executing task %s (stage=%s)", l.cfg.WorkerID, task.ID, stageKind)
+
+	wsPath, branch, err := l.git.Prepare(ctx, l.cfg.WorkerID, task)
+	if err != nil {
+		l.log.Printf("worker %s git prepare failed for %s: %v", l.cfg.WorkerID, task.ID, err)
+		_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+			TaskID:   task.ID,
+			Signal:   protocol.SignalWorking,
+			Provider: l.cfg.CLI,
+			Failed:   true,
+			Message:  "git prepare failed: " + err.Error(),
+		})
+		return
+	}
+
+	// Sync private .vibe/ shared context (AGENTS.md, file locks, peer messages, knowledge, transcript).
+	l.syncVibe(ctx, wsPath, task.ID, transcript)
+
+	// Collect any initial pending steers and ACK them once handed to the driver.
+	steerTexts := make([]string, 0, len(initialSteers))
+	for _, sm := range initialSteers {
+		steerTexts = append(steerTexts, sm.Message)
+	}
+
+	model := claimedModel
+	if model == "" {
+		l.activeMu.Lock()
+		model = l.liveModel
+		l.activeMu.Unlock()
+	}
+
+	taskCtx := driver.TaskContext{
+		TaskID:            task.ID,
+		Title:             task.Title,
+		Prompt:            task.Prompt,
+		StageKind:         stageKind,
+		Branch:            branch,
+		BaseBranch:        task.BaseBranch,
+		LastCommitSHA:     task.LastCommitSHA,
+		PRURL:             task.PRURL,
+		SessionID:         task.SessionID,
+		Model:             model,
+		PendingSteers:     steerTexts,
+		TranscriptHistory: transcript,
+	}
+	if stageKind == protocol.StageReview {
+		taskCtx.DiffSummary = l.git.DiffSummary(ctx, wsPath, task.BaseBranch)
+	}
+
+	drv := l.newDriver()
+	l.activeMu.Lock()
+	l.activeTask = task.ID
+	l.activeWSPath = wsPath
+	l.activeDrv = drv
+	l.activeMu.Unlock()
+	defer func() {
+		l.activeMu.Lock()
+		l.activeTask = ""
+		l.activeWSPath = ""
+		l.activeDrv = nil
+		l.activeMu.Unlock()
+	}()
+
+	taskRunCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	if err := drv.Start(taskRunCtx, taskCtx, wsPath); err != nil {
+		if isCD, until := driver.DetectCooldown(err.Error()); isCD {
+			var sha, cpErrStr string
+			var files []string
+			if branch != "" {
+				files = l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
+				var cpErr error
+				sha, cpErr = l.git.CommitAndPush(ctx, wsPath, branch, "hydra: checkpoint before cooldown")
+				if cpErr != nil {
+					cpErrStr = cpErr.Error()
+					l.log.Printf("worker %s checkpoint push failed on start cooldown for %s: %v", l.cfg.WorkerID, task.ID, cpErr)
+				}
+			}
+			_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+				TaskID:           task.ID,
+				Signal:           protocol.SignalCooldown,
+				Branch:           branch,
+				CommitSHA:        sha,
+				ChangedFiles:     files,
+				CheckpointReason: "cooldown",
+				CheckpointError:  cpErrStr,
+				Provider:         l.cfg.CLI,
+				RetryAfter:       until,
+				Message:          err.Error(),
+			})
+			return
+		}
+		_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+			TaskID:   task.ID,
+			Signal:   protocol.SignalWorking,
+			Provider: l.cfg.CLI,
+			Failed:   true,
+			Message:  "driver start failed: " + err.Error(),
+		})
+		l.emitEvent(ctx, "driver_start_failed", task.ID, err.Error())
+		return
+	}
+
+	_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+		TaskID:   task.ID,
+		Signal:   protocol.SignalWorking,
+		Branch:   branch,
+		Provider: l.cfg.CLI,
+		Message:  l.cfg.CLI + " driver running",
+	})
+
+	// Listen for driver events, live mid-turn steers, direct peer messages, stall watchdog, and cancellations concurrently.
+	// Steers & peer messages are held in-flight and only ACKed after the driver emits a subsequent progress/terminal event.
+	events := drv.Events()
+	ackedSteers := make(map[int64]bool)
+	ackedPeers := make(map[int64]bool)
+	inFlightSteers := make([]int64, 0, len(initialSteers))
+	for _, sm := range initialSteers {
+		inFlightSteers = append(inFlightSteers, sm.ID)
+	}
+	inFlightPeers := []int64{}
+
+	confirmInFlight := func() {
+		for _, id := range inFlightSteers {
+			if !ackedSteers[id] {
+				ackedSteers[id] = true
+				l.ackSteer(ctx, id)
+			}
+		}
+		inFlightSteers = inFlightSteers[:0]
+		for _, id := range inFlightPeers {
+			if !ackedPeers[id] {
+				ackedPeers[id] = true
+				l.ackPeerMessage(ctx, id)
+			}
+		}
+		inFlightPeers = inFlightPeers[:0]
+	}
+
+	var stallTimer *time.Timer
+	var stallCh <-chan time.Time
+	resetStall := func() {
+		if l.cfg.StallTimeout <= 0 {
+			return
+		}
+		if stallTimer == nil {
+			stallTimer = time.NewTimer(l.cfg.StallTimeout)
+			stallCh = stallTimer.C
+		} else {
+			if !stallTimer.Stop() {
+				select {
+				case <-stallTimer.C:
+				default:
+				}
+			}
+			stallTimer.Reset(l.cfg.StallTimeout)
+		}
+	}
+	resetStall()
+	defer func() {
+		if stallTimer != nil {
+			stallTimer.Stop()
+		}
+	}()
+
+	checkpointAndFiles := func(reason string) (string, []string, string) {
+		var sha, cpErrStr string
+		var files []string
+		if branch != "" {
+			files = l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
+			var cpErr error
+			sha, cpErr = l.git.CommitAndPush(ctx, wsPath, branch, "hydra: checkpoint ("+reason+")")
+			if cpErr != nil {
+				cpErrStr = cpErr.Error()
+				l.log.Printf("worker %s checkpoint push failed (%s) for %s: %v", l.cfg.WorkerID, reason, task.ID, cpErr)
+			}
+		}
+		return sha, files, cpErrStr
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = drv.Interrupt(context.Background())
+			return
+
+		case <-stallCh:
+			l.log.Printf("worker %s stall watchdog triggered for task %s after %s without driver activity", l.cfg.WorkerID, task.ID, l.cfg.StallTimeout)
+			l.emitEvent(ctx, "stall_watchdog", task.ID, fmt.Sprintf("%s driver stalled after %s", l.cfg.CLI, l.cfg.StallTimeout))
+			_ = drv.Interrupt(context.Background())
+			cancelRun()
+			sha, files, cpErrStr := checkpointAndFiles("stall")
+			_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+				TaskID:           task.ID,
+				Signal:           protocol.SignalWorking,
+				Branch:           branch,
+				CommitSHA:        sha,
+				ChangedFiles:     files,
+				CheckpointReason: "stall",
+				CheckpointError:  cpErrStr,
+				Provider:         l.cfg.CLI,
+				Transient:        true,
+				Failed:           true,
+				Message:          fmt.Sprintf("%s driver stalled (no activity for %s); checkpointed and interrupted", l.cfg.CLI, l.cfg.StallTimeout),
+			})
+			return
+
+		case cancelID := <-l.cancelCh:
+			if cancelID == task.ID {
+				l.log.Printf("worker %s interrupting cancelled task %s", l.cfg.WorkerID, task.ID)
+				_ = drv.Interrupt(context.Background())
+				cancelRun()
+				return
+			}
+
+		case sm := <-l.steerCh:
+			if sm.TaskID != task.ID || ackedSteers[sm.ID] {
+				continue
+			}
+			resetStall()
+			if err := drv.Steer(taskRunCtx, sm.Message); err != nil {
+				l.log.Printf("worker %s steer delivery failed: %v", l.cfg.WorkerID, err)
+			} else if ackDrv, ok := drv.(driver.SteerAckDriver); ok && ackDrv.SteerAcknowledgedSynchronously() {
+				ackedSteers[sm.ID] = true
+				l.ackSteer(ctx, sm.ID)
+			} else {
+				// Defer ACK until turn completion or explicit NEEDS_INPUT for drivers without RPC steer ACK.
+				inFlightSteers = append(inFlightSteers, sm.ID)
+			}
+
+		case pm := <-l.peerCh:
+			if ackedPeers[pm.ID] {
+				continue
+			}
+			resetStall()
+			topic := pm.Topic
+			if topic == "" {
+				topic = "direct"
+			}
+			formatted := fmt.Sprintf("[Direct peer message #%d from %s (topic=%s)]: %s", pm.ID, pm.From, topic, pm.Body)
+			if err := drv.Steer(taskRunCtx, formatted); err != nil {
+				l.log.Printf("worker %s peer message #%d delivery failed: %v", l.cfg.WorkerID, pm.ID, err)
+			} else if ackDrv, ok := drv.(driver.SteerAckDriver); ok && ackDrv.SteerAcknowledgedSynchronously() {
+				ackedPeers[pm.ID] = true
+				l.ackPeerMessage(ctx, pm.ID)
+			} else {
+				// Defer ACK until turn completion or explicit NEEDS_INPUT for drivers without RPC steer ACK.
+				inFlightPeers = append(inFlightPeers, pm.ID)
+			}
+
+		case ev, ok := <-events:
+			resetStall()
+			if !ok {
+				// Driver exited without emitting a terminal signal; checkpoint dirty work and report failure/cooldown cleanly.
+				msg := l.cfg.CLI + " driver exited unexpectedly without completing task"
+				if waitErr := drv.Wait(); waitErr != nil {
+					msg = fmt.Sprintf("%s driver crashed: %v", l.cfg.CLI, waitErr)
+				}
+				if isCD, until := driver.DetectCooldown(msg); isCD {
+					sha, files, cpErrStr := checkpointAndFiles("cooldown")
+					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+						TaskID:           task.ID,
+						Signal:           protocol.SignalCooldown,
+						Branch:           branch,
+						CommitSHA:        sha,
+						ChangedFiles:     files,
+						CheckpointReason: "cooldown",
+						CheckpointError:  cpErrStr,
+						Provider:         l.cfg.CLI,
+						RetryAfter:       until,
+						Message:          msg,
+					})
+				} else {
+					sha, files, cpErrStr := checkpointAndFiles("crash")
+					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+						TaskID:           task.ID,
+						Signal:           protocol.SignalWorking,
+						Branch:           branch,
+						CommitSHA:        sha,
+						ChangedFiles:     files,
+						CheckpointReason: "crash",
+						CheckpointError:  cpErrStr,
+						Provider:         l.cfg.CLI,
+						Transient:        true,
+						Failed:           true,
+						Message:          msg,
+					})
+				}
+				return
+			}
+			switch ev.Signal {
+			case protocol.SignalWorking:
+				if ev.Err != nil {
+					sha, files, cpErrStr := checkpointAndFiles("crash")
+					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+						TaskID:           task.ID,
+						Signal:           protocol.SignalWorking,
+						Branch:           branch,
+						CommitSHA:        sha,
+						ChangedFiles:     files,
+						CheckpointReason: "crash",
+						CheckpointError:  cpErrStr,
+						Provider:         l.cfg.CLI,
+						SessionID:        ev.SessionID,
+						Transient:        true,
+						Failed:           true,
+						Message:          ev.Message,
+					})
+					return
+				}
+				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+					TaskID:    task.ID,
+					Signal:    protocol.SignalWorking,
+					Branch:    branch,
+					Provider:  l.cfg.CLI,
+					SessionID: ev.SessionID,
+					Message:   ev.Message,
+				})
+
+			case protocol.SignalNeedsInput:
+				confirmInFlight()
+				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+					TaskID:    task.ID,
+					Signal:    protocol.SignalNeedsInput,
+					Branch:    branch,
+					Provider:  l.cfg.CLI,
+					SessionID: ev.SessionID,
+					Message:   ev.Message,
+				})
+
+			case protocol.SignalCooldown:
+				// NFR-03: Push any committed/uncommitted progress before reporting COOLDOWN so Worker B resumes seamlessly.
+				sha, files, cpErrStr := checkpointAndFiles("cooldown")
+				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+					TaskID:           task.ID,
+					Signal:           protocol.SignalCooldown,
+					Branch:           branch,
+					CommitSHA:        sha,
+					ChangedFiles:     files,
+					CheckpointReason: "cooldown",
+					CheckpointError:  cpErrStr,
+					Provider:         l.cfg.CLI,
+					SessionID:        ev.SessionID,
+					RetryAfter:       ev.RetryAfter,
+					Message:          ev.Message,
+				})
+				_ = drv.Interrupt(context.Background())
+				return
+
+			case protocol.SignalSubmitted:
+				confirmInFlight()
+				if stageKind == protocol.StageReview || branch == "" {
+					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+						TaskID:       task.ID,
+						Signal:       protocol.SignalSubmitted,
+						Branch:       branch,
+						SessionID:    ev.SessionID,
+						CostUSD:      ev.CostUSD,
+						InputTokens:  ev.InputTokens,
+						OutputTokens: ev.OutputTokens,
+						Provider:     l.cfg.CLI,
+						Message:      ev.Message,
+						Review:       ev.Review,
+					})
+					return
+				}
+				var testsRun string
+				if strings.TrimSpace(task.VerifyCommand) != "" {
+					out, vErr := runVerifyCommand(ctx, wsPath, task.VerifyCommand)
+					testsRun = fmt.Sprintf("$ %s\n%s", task.VerifyCommand, out)
+					if vErr != nil {
+						_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+							TaskID:   task.ID,
+							Signal:   protocol.SignalWorking,
+							Branch:   branch,
+							Provider: l.cfg.CLI,
+							TestsRun: testsRun,
+							Failed:   true,
+							Message:  fmt.Sprintf("independent verification failed (%s): %v\n%s", task.VerifyCommand, vErr, out),
+						})
+						return
+					}
+				}
+				files := l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
+				sha, pushErr := l.git.CommitAndPush(ctx, wsPath, branch, "hydra: "+task.Title)
+				if pushErr != nil {
+					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+						TaskID:          task.ID,
+						Signal:          protocol.SignalWorking,
+						Provider:        l.cfg.CLI,
+						CheckpointError: pushErr.Error(),
+						Failed:          true,
+						Message:         "git push failed: " + pushErr.Error(),
+					})
+					return
+				}
+				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
+					TaskID:           task.ID,
+					Signal:           protocol.SignalSubmitted,
+					Branch:           branch,
+					CommitSHA:        sha,
+					ChangedFiles:     files,
+					CheckpointReason: "submitted",
+					TestsRun:         testsRun,
+					SessionID:        ev.SessionID,
+					CostUSD:          ev.CostUSD,
+					InputTokens:      ev.InputTokens,
+					OutputTokens:     ev.OutputTokens,
+					Provider:         l.cfg.CLI,
+					Message:          ev.Message,
+				})
+				return
+			}
+		}
+	}
+}
+
+func runVerifyCommand(ctx context.Context, wsPath, command string) (string, error) {
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = wsPath
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	out := strings.TrimSpace(buf.String())
+	if len(out) > 4096 {
+		out = out[len(out)-4096:]
+	}
+	return out, err
 }
 
 func (l *Listener) emitEvent(ctx context.Context, kind, taskID, message string) {
