@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/gorilla/websocket"
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
 	"github.com/mustaphaabiola/hydra/internal/driver"
 	"github.com/mustaphaabiola/hydra/internal/protocol"
@@ -218,6 +219,106 @@ func (l *Listener) runHeartbeat(ctx context.Context) {
 				select {
 				case l.steerCh <- sm:
 				default:
+				}
+			}
+		}
+	}
+}
+
+func (l *Listener) runWebSocket(ctx context.Context) {
+	wsURL := strings.Replace(l.cfg.HubURL, "https://", "wss://", 1)
+	wsURL = strings.Replace(wsURL, "http://", "ws://", 1)
+	wsURL += "/ws?worker_id=" + url.QueryEscape(l.cfg.WorkerID)
+
+	header := http.Header{}
+	if l.cfg.AuthToken != "" {
+		header.Set("Authorization", "Bearer "+l.cfg.AuthToken)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, header)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+
+		for {
+			var env protocol.WSEnvelope
+			if err := conn.ReadJSON(&env); err != nil {
+				_ = conn.Close()
+				break
+			}
+			switch env.Type {
+			case protocol.WSTypeSteer:
+				var sm protocol.SteerMessage
+				if json.Unmarshal(env.Payload, &sm) == nil {
+					select {
+					case l.steerCh <- sm:
+					default:
+					}
+				}
+			case protocol.WSTypeCancel:
+				var p struct {
+					TaskID string `json:"task_id"`
+				}
+				if json.Unmarshal(env.Payload, &p) == nil {
+					select {
+					case l.cancelCh <- p.TaskID:
+					default:
+					}
+				}
+			case protocol.WSTypeWake:
+				var p struct {
+					Reason    string `json:"reason"`
+					MessageID int64  `json:"message_id"`
+				}
+				if json.Unmarshal(env.Payload, &p) == nil && p.Reason == "peer_message" && p.MessageID > 0 {
+					select {
+					case l.peerWakeCh <- p.MessageID:
+					default:
+					}
+					continue
+				}
+				select {
+				case l.wakeCh <- struct{}{}:
+				default:
+				}
+			case protocol.WSTypeConfigUpdate:
+				var w protocol.Worker
+				if json.Unmarshal(env.Payload, &w) == nil {
+					l.activeMu.Lock()
+					l.liveModel = w.Model
+					l.activeMu.Unlock()
+					l.log.Printf("worker %s updated live config (model=%q profile=%q)", l.cfg.WorkerID, w.Model, w.Profile)
+				}
+			case protocol.WSTypeVibeMessage:
+				var pm protocol.PeerMessage
+				if json.Unmarshal(env.Payload, &pm) == nil && pm.ID > 0 {
+					l.activeMu.Lock()
+					wsPath := l.activeWSPath
+					activeTask := l.activeTask
+					l.activeMu.Unlock()
+					if wsPath != "" {
+						go l.syncVibe(ctx, wsPath, "", nil)
+					} else {
+						go l.syncVibe(ctx, l.cfg.WorkDir, "", nil)
+					}
+					// Deliver direct peer messages (addressed to this worker) live into the active turn.
+					if activeTask != "" && pm.To == l.cfg.WorkerID && pm.From != l.cfg.WorkerID {
+						select {
+						case l.peerCh <- pm:
+						default:
+						}
+					}
+				} else {
+					go l.syncVibe(ctx, l.cfg.WorkDir, "", nil)
 				}
 			}
 		}
