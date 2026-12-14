@@ -771,6 +771,120 @@ func runVerifyCommand(ctx context.Context, wsPath, command string) (string, erro
 	return out, err
 }
 
+// handleIdlePeerMessage wakes an idle worker to run its local CLI driver for a
+// direct peer message sent with wake=true, acknowledges the message, and posts
+// the reply back to the sender with wake=false to prevent ping-pong loops.
+func (l *Listener) handleIdlePeerMessage(ctx context.Context, msgID int64) {
+	var resp struct {
+		Messages []protocol.PeerMessage `json:"messages"`
+	}
+	path := fmt.Sprintf("/api/v1/vibe/messages?to=%s&unconsumed=1", url.QueryEscape(l.cfg.WorkerID))
+	if _, err := l.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		l.log.Printf("worker %s failed to fetch peer message #%d: %v", l.cfg.WorkerID, msgID, err)
+		return
+	}
+	var pm *protocol.PeerMessage
+	for i := range resp.Messages {
+		m := &resp.Messages[i]
+		if m.ID == msgID && m.To == l.cfg.WorkerID && m.From != l.cfg.WorkerID && m.ConsumedAt == nil {
+			pm = m
+			break
+		}
+	}
+	if pm == nil {
+		// Already consumed (e.g. delivered live during a task) or not addressed directly to this worker.
+		return
+	}
+
+	_ = os.MkdirAll(l.cfg.WorkDir, 0o755)
+	l.syncVibe(ctx, l.cfg.WorkDir, "", nil)
+
+	l.activeMu.Lock()
+	model := l.liveModel
+	l.activeMu.Unlock()
+
+	topic := pm.Topic
+	if topic == "" {
+		topic = "direct"
+	}
+	taskCtx := driver.TaskContext{
+		TaskID: fmt.Sprintf("peer-%d", pm.ID),
+		Title:  fmt.Sprintf("Peer message #%d from %s", pm.ID, pm.From),
+		Prompt: fmt.Sprintf(
+			"You received a direct peer message #%d from %s (topic=%s):\n\n%s\n\nReply concisely in plain text. Do not modify files or create git commits unless explicitly asked.",
+			pm.ID, pm.From, topic, pm.Body,
+		),
+		StageKind: protocol.StageImplement,
+		Model:     model,
+	}
+
+	l.log.Printf("worker %s handling direct peer message #%d from %s", l.cfg.WorkerID, pm.ID, pm.From)
+	l.emitEvent(ctx, "peer_wake_received", taskCtx.TaskID, fmt.Sprintf("peer message #%d from %s", pm.ID, pm.From))
+	drv := l.newDriver()
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	if err := drv.Start(runCtx, taskCtx, l.cfg.WorkDir); err != nil {
+		l.log.Printf("worker %s failed to start driver for peer message #%d: %v", l.cfg.WorkerID, pm.ID, err)
+		l.emitEvent(ctx, "peer_driver_error", taskCtx.TaskID, fmt.Sprintf("driver start failed for peer message #%d: %v", pm.ID, err))
+		l.ackPeerMessage(ctx, pm.ID)
+		l.postPeerReply(ctx, pm, fmt.Sprintf("error: failed to start %s driver: %v", l.cfg.CLI, err))
+		return
+	}
+
+	var stallTimer *time.Timer
+	var stallCh <-chan time.Time
+	if l.cfg.StallTimeout > 0 {
+		stallTimer = time.NewTimer(l.cfg.StallTimeout)
+		stallCh = stallTimer.C
+		defer stallTimer.Stop()
+	}
+
+	var reply string
+	events := drv.Events()
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			_ = drv.Interrupt(context.Background())
+			return
+		case <-stallCh:
+			_ = drv.Interrupt(context.Background())
+			cancelRun()
+			reply = fmt.Sprintf("error: %s driver stalled handling peer message #%d", l.cfg.CLI, pm.ID)
+			break loop
+		case ev, ok := <-events:
+			if !ok {
+				if reply == "" {
+					if waitErr := drv.Wait(); waitErr != nil {
+						reply = fmt.Sprintf("error: %s driver exited: %v", l.cfg.CLI, waitErr)
+					}
+				}
+				break loop
+			}
+			if ev.Err != nil {
+				reply = fmt.Sprintf("error: %v", ev.Err)
+				break loop
+			}
+			if ev.Signal == protocol.SignalSubmitted || ev.Signal == protocol.SignalNeedsInput || ev.Done {
+				reply = strings.TrimSpace(ev.Message)
+				_ = drv.Interrupt(context.Background())
+				break loop
+			}
+		}
+	}
+
+	l.ackPeerMessage(ctx, pm.ID)
+	if reply != "" {
+		l.postPeerReply(ctx, pm, reply)
+		if strings.HasPrefix(reply, "error:") {
+			l.emitEvent(ctx, "peer_driver_error", taskCtx.TaskID, reply)
+		} else {
+			l.emitEvent(ctx, "peer_reply_sent", taskCtx.TaskID, fmt.Sprintf("replied to peer message #%d from %s", pm.ID, pm.From))
+		}
+	}
+}
+
 func (l *Listener) emitEvent(ctx context.Context, kind, taskID, message string) {
 	if l.cfg.WorkerID == "" || kind == "" {
 		return
@@ -784,4 +898,19 @@ func (l *Listener) emitEvent(ctx context.Context, kind, taskID, message string) 
 			Message: message,
 		}, nil)
 	}()
+}
+
+func (l *Listener) postPeerReply(ctx context.Context, orig *protocol.PeerMessage, body string) {
+	to := orig.From
+	if to == "" {
+		to = "*"
+	}
+	_, _ = l.doJSON(ctx, http.MethodPost, "/api/v1/vibe/messages", protocol.SendPeerMessageRequest{
+		From:      l.cfg.WorkerID,
+		To:        to,
+		Topic:     orig.Topic,
+		ReplyToID: orig.ID,
+		Body:      body,
+		Wake:      false,
+	}, nil)
 }
