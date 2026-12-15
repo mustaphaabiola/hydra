@@ -5,11 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/gorilla/websocket"
-	"github.com/mustaphaabiola/hydra/internal/buildinfo"
-	"github.com/mustaphaabiola/hydra/internal/driver"
-	"github.com/mustaphaabiola/hydra/internal/protocol"
-	"github.com/mustaphaabiola/hydra/internal/vibe"
 	"io"
 	"log"
 	"net/http"
@@ -19,6 +14,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/driver"
+	"github.com/mustaphaabiola/hydra/internal/protocol"
+	"github.com/mustaphaabiola/hydra/internal/vibe"
 )
 
 // Config configures a Remote Worker Listener daemon.
@@ -91,6 +92,47 @@ func NewListener(cfg Config) *Listener {
 		peerWakeCh: make(chan int64, 32),
 		cancelCh:   make(chan string, 8),
 		wakeCh:     make(chan struct{}, 4),
+	}
+}
+
+// Run starts the worker listener: registers with Hub, opens outbound WS, sends heartbeats, and processes tasks.
+func (l *Listener) Run(ctx context.Context) error {
+	if err := l.register(ctx); err != nil {
+		return fmt.Errorf("register worker %s: %w", l.cfg.WorkerID, err)
+	}
+	l.log.Printf("worker %s registered with hub %s (cli=%s tags=%v)", l.cfg.WorkerID, l.cfg.HubURL, l.cfg.CLI, l.cfg.Tags)
+
+	// Start outbound WebSocket control channel (FR-23: zero inbound ports on worker).
+	go l.runWebSocket(ctx)
+	// Start periodic heartbeat & lease renewal loop (FR-06).
+	go l.runHeartbeat(ctx)
+
+	ticker := time.NewTicker(l.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msgID := <-l.peerWakeCh:
+			l.handleIdlePeerMessage(ctx, msgID)
+		case <-l.wakeCh:
+			claim, err := l.claimTask(ctx)
+			if err != nil {
+				continue
+			}
+			if claim != nil && claim.Task != nil {
+				l.executeTask(ctx, claim.Task, claim.PendingSteers, claim.Transcript, claim.Model)
+			}
+		case <-ticker.C:
+			claim, err := l.claimTask(ctx)
+			if err != nil {
+				continue
+			}
+			if claim != nil && claim.Task != nil {
+				l.executeTask(ctx, claim.Task, claim.PendingSteers, claim.Transcript, claim.Model)
+			}
+		}
 	}
 }
 
