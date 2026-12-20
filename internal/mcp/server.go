@@ -221,6 +221,22 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/resume", nil)
 
+	case "list_tasks":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
+
+	case "dispatch_task":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks", args)
+
+	case "dispatch_dag":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/dags", args)
+
+	case "get_task_status":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks/"+id, nil)
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -297,6 +313,85 @@ func toolDefinitions() []map[string]any {
 					"worker_id": map[string]any{"type": "string", "description": "Worker ID to resume (from list_workers)."},
 				},
 				"required": []string{"worker_id"},
+			},
+		},
+		{
+			"name":        "list_tasks",
+			"description": "List all tasks managed by the Hydra Control Plane.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "dispatch_task",
+			"description": "Enqueue a task or multi-stage pipeline (e.g. implement[codex] -> review[claude] -> merge) onto the distributed worker fleet.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":          map[string]any{"type": "string", "description": "Short task title (used for PR title)."},
+					"prompt":         map[string]any{"type": "string", "description": "Detailed engineering specification for the worker."},
+					"required_tags":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Capability tags required for the implementing worker (e.g. ['codex'])."},
+					"base_branch":    map[string]any{"type": "string", "description": "Git base branch (default: 'main')."},
+					"repo":           map[string]any{"type": "string", "description": "Optional GitHub repo 'owner/repo' (defaults to Hub default)."},
+					"depends_on":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional upstream task IDs that must be MERGED before this task can be claimed."},
+					"target_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional file paths or globs this task will modify; checked against active reservations before claim and auto-reserved on claim."},
+					"verify_command": map[string]any{"type": "string", "description": "Optional shell command executed by the worker to independently verify tests/builds before submitting."},
+					"pipeline": map[string]any{
+						"type":        "array",
+						"description": "Optional multi-stage pipeline: [{kind: 'implement'|'review'|'merge', required_tags: [...]}].",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"kind":          map[string]any{"type": "string", "enum": []string{"implement", "review", "merge"}},
+								"required_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"prompt":        map[string]any{"type": "string"},
+							},
+							"required": []string{"kind"},
+						},
+					},
+				},
+				"required": []string{"title", "prompt"},
+			},
+		},
+		{
+			"name":        "dispatch_dag",
+			"description": "Atomically dispatch a multi-task dependency graph (DAG). Tasks declare symbolic refs and depends_on; downstream tasks stay queued until all upstream dependencies are MERGED, and cycles are rejected.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"base_branch": map[string]any{"type": "string", "description": "Default Git base branch for all tasks (default: 'main')."},
+					"repo":        map[string]any{"type": "string", "description": "Optional default GitHub repo 'owner/repo'."},
+					"tasks": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"ref":            map[string]any{"type": "string", "description": "Local symbolic ID (e.g. 'schema', 'api', 'ui') referenced by depends_on."},
+								"title":          map[string]any{"type": "string"},
+								"prompt":         map[string]any{"type": "string"},
+								"required_tags":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"depends_on":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Symbolic refs within this DAG or existing task IDs."},
+								"target_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional file paths or globs this task will modify; checked against active reservations before claim."},
+								"verify_command": map[string]any{"type": "string", "description": "Optional shell command executed by the worker to independently verify tests/builds before submitting."},
+								"pipeline":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							},
+							"required": []string{"ref", "title", "prompt"},
+						},
+					},
+				},
+				"required": []string{"tasks"},
+			},
+		},
+		{
+			"name":        "get_task_status",
+			"description": "Get the current state, assigned worker, Git branch, commit SHA, PR URL, CI status, and latest summary for a task.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id"},
 			},
 		},
 	}
