@@ -195,6 +195,32 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "get_config":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/config", nil)
 
+	case "set_repo":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/config", args)
+
+	case "set_default_tags":
+		tags, ok := args["default_tags"]
+		if !ok || tags == nil {
+			tags = []string{}
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/config", map[string]any{
+			"default_tags": tags,
+		})
+
+	case "pause_worker":
+		id, _ := args["worker_id"].(string)
+		if id == "" {
+			return "worker_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/pause", nil)
+
+	case "resume_worker":
+		id, _ := args["worker_id"].(string)
+		if id == "" {
+			return "worker_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/resume", nil)
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -221,6 +247,56 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "set_repo",
+			"description": "Switch the active default GitHub repository (and optional repo_url / base_branch) for all subsequent tasks without restarting the Hub or workers.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":        map[string]any{"type": "string", "description": "GitHub repository in 'owner/repo' format."},
+					"repo_url":    map[string]any{"type": "string", "description": "Optional git clone URL (SSH or HTTPS; auto-derived from repo if omitted)."},
+					"base_branch": map[string]any{"type": "string", "description": "Optional default base branch (default: 'main')."},
+				},
+				"required": []string{"repo"},
+			},
+		},
+		{
+			"name":        "set_default_tags",
+			"description": "Switch the default worker routing tags (e.g. ['agy', 'alice'] or ['claude']) applied to subsequent untagged tasks. Pass an empty array [] to clear and allow any online worker.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"default_tags": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Default capability/host tags (e.g. ['agy', 'alice']). Empty [] clears the default.",
+					},
+				},
+				"required": []string{"default_tags"},
+			},
+		},
+		{
+			"name":        "pause_worker",
+			"description": "Pause a specific worker (e.g. 'alice-codex') so it stops claiming new tasks without restarting its process.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worker_id": map[string]any{"type": "string", "description": "Worker ID to pause (from list_workers)."},
+				},
+				"required": []string{"worker_id"},
+			},
+		},
+		{
+			"name":        "resume_worker",
+			"description": "Resume a previously paused worker so it can claim new tasks again.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worker_id": map[string]any{"type": "string", "description": "Worker ID to resume (from list_workers)."},
+				},
+				"required": []string{"worker_id"},
 			},
 		},
 	}
