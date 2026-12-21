@@ -221,6 +221,23 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/resume", nil)
 
+	case "set_worker_config":
+		id, _ := args["worker_id"].(string)
+		if id == "" {
+			return "worker_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/config", args)
+
+	case "wake_worker":
+		id, _ := args["worker_id"].(string)
+		if id == "" {
+			return "worker_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workers/"+id+"/wake", nil)
+
+	case "set_budget_and_fallback":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/config", args)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -488,6 +505,43 @@ func toolDefinitions() []map[string]any {
 					"author":  map[string]any{"type": "string"},
 				},
 				"required": []string{"task_id", "note"},
+			},
+		},
+		{
+			"name":        "set_worker_config",
+			"description": "Live-switch a worker's model, reassign its profile/tags, or set its spending limit without restarting.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worker_id":     map[string]any{"type": "string"},
+					"model":         map[string]any{"type": "string"},
+					"profile":       map[string]any{"type": "string"},
+					"tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"max_spend_usd": map[string]any{"type": "number"},
+				},
+				"required": []string{"worker_id"},
+			},
+		},
+		{
+			"name":        "wake_worker",
+			"description": "Immediately wake an idle worker over WebSocket so it claims work or reads peer messages without waiting for poll interval.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"worker_id": map[string]any{"type": "string"}},
+				"required":   []string{"worker_id"},
+			},
+		},
+		{
+			"name":        "set_budget_and_fallback",
+			"description": "Configure Hub spending limit (max_spend_usd), default_model, engine fallback_order (e.g. ['claude','agy','codex']), and autonomous issue_intake_label.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"max_spend_usd":      map[string]any{"type": "number"},
+					"default_model":      map[string]any{"type": "string"},
+					"fallback_order":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"issue_intake_label": map[string]any{"type": "string"},
+				},
 			},
 		},
 	}
