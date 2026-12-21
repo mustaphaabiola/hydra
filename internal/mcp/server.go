@@ -237,6 +237,52 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks/"+id, nil)
 
+	case "steer_task":
+		id, _ := args["task_id"].(string)
+		msg, _ := args["message"].(string)
+		if id == "" || msg == "" {
+			return "task_id and message are required", true
+		}
+		sender, _ := args["sender"].(string)
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/steer", map[string]any{
+			"sender":  sender,
+			"message": msg,
+		})
+
+	case "cancel_task":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/cancel", nil)
+
+	case "approve_and_merge":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		method, _ := args["merge_method"].(string)
+		force, _ := args["force"].(bool)
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/approve-merge", map[string]any{
+			"merge_method": method,
+			"force":        force,
+		})
+
+	case "post_handoff_note":
+		id, _ := args["task_id"].(string)
+		note, _ := args["note"].(string)
+		author, _ := args["author"].(string)
+		if id == "" || note == "" {
+			return "task_id and note are required", true
+		}
+		if author == "" {
+			author = "commander"
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/handoff", map[string]any{
+			"author": author,
+			"note":   note,
+		})
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -392,6 +438,56 @@ func toolDefinitions() []map[string]any {
 					"task_id": map[string]any{"type": "string"},
 				},
 				"required": []string{"task_id"},
+			},
+		},
+		{
+			"name":        "steer_task",
+			"description": "Inject real-time mid-turn feedback or instructions into the active worker's session.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"message": map[string]any{"type": "string"},
+					"sender":  map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id", "message"},
+			},
+		},
+		{
+			"name":        "cancel_task",
+			"description": "Interrupt the active worker and cancel the task, releasing its lease.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id"},
+			},
+		},
+		{
+			"name":        "approve_and_merge",
+			"description": "Trigger the Control Plane to merge the task's Pull Request once CI is green.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id":      map[string]any{"type": "string"},
+					"merge_method": map[string]any{"type": "string", "enum": []string{"squash", "merge", "rebase"}},
+					"force":        map[string]any{"type": "boolean"},
+				},
+				"required": []string{"task_id"},
+			},
+		},
+		{
+			"name":        "post_handoff_note",
+			"description": "Persist a durable cross-agent architectural note or handoff brief to the PR and orphan agent-state branch.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"note":    map[string]any{"type": "string"},
+					"author":  map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id", "note"},
 			},
 		},
 	}
