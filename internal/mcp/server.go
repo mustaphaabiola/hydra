@@ -238,6 +238,15 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "set_budget_and_fallback":
 		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/config", args)
 
+	case "reserve_files":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/vibe/reservations", args)
+
+	case "release_files":
+		out, err = s.callHub(ctx, http.MethodDelete, "/api/v1/vibe/reservations", args)
+
+	case "list_file_reservations":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/reservations", nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -543,6 +552,37 @@ func toolDefinitions() []map[string]any {
 					"issue_intake_label": map[string]any{"type": "string"},
 				},
 			},
+		},
+		{
+			"name":        "reserve_files",
+			"description": "Reserve file/directory paths in .vibe/ownership before editing to prevent overlapping modifications by competing agents.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worker_id":   map[string]any{"type": "string"},
+					"task_id":     map[string]any{"type": "string"},
+					"paths":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ttl_seconds": map[string]any{"type": "integer"},
+				},
+				"required": []string{"task_id", "paths"},
+			},
+		},
+		{
+			"name":        "release_files",
+			"description": "Release file reservations held by a task.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id": map[string]any{"type": "string"},
+					"paths":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"task_id"},
+			},
+		},
+		{
+			"name":        "list_file_reservations",
+			"description": "List all active .vibe file ownership locks across the fleet.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
 }
