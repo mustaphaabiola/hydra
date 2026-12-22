@@ -247,6 +247,45 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "list_file_reservations":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/reservations", nil)
 
+	case "send_peer_message":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/vibe/messages", args)
+
+	case "list_peer_messages":
+		q := ""
+		if to, _ := args["to"].(string); to != "" {
+			q = "?to=" + to
+		}
+		if unc, _ := args["unconsumed"].(bool); unc {
+			if q == "" {
+				q = "?unconsumed=1"
+			} else {
+				q += "&unconsumed=1"
+			}
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/messages"+q, nil)
+
+	case "ack_peer_message":
+		idFloat, _ := args["message_id"].(float64)
+		if idFloat <= 0 {
+			return "message_id is required", true
+		}
+		consumer, _ := args["consumer"].(string)
+		out, err = s.callHub(ctx, http.MethodPost, fmt.Sprintf("/api/v1/vibe/messages/%d/ack", int64(idFloat)), map[string]any{"consumer": consumer})
+
+	case "list_worker_events":
+		var params []string
+		if wid, _ := args["worker_id"].(string); wid != "" {
+			params = append(params, "worker_id="+wid)
+		}
+		if lim, _ := args["limit"].(float64); lim > 0 {
+			params = append(params, fmt.Sprintf("limit=%d", int(lim)))
+		}
+		q := ""
+		if len(params) > 0 {
+			q = "?" + strings.Join(params, "&")
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/worker-events"+q, nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -583,6 +622,55 @@ func toolDefinitions() []map[string]any {
 			"name":        "list_file_reservations",
 			"description": "List all active .vibe file ownership locks across the fleet.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "send_peer_message",
+			"description": "Send a direct or broadcast ('*') .vibe peer message between agents, optionally waking the target worker.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"from":  map[string]any{"type": "string"},
+					"to":    map[string]any{"type": "string"},
+					"topic": map[string]any{"type": "string"},
+					"body":  map[string]any{"type": "string"},
+					"wake":  map[string]any{"type": "boolean"},
+				},
+				"required": []string{"body"},
+			},
+		},
+		{
+			"name":        "list_peer_messages",
+			"description": "List .vibe peer messages (optionally filtered by recipient or unconsumed only).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"to":         map[string]any{"type": "string"},
+					"unconsumed": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "ack_peer_message",
+			"description": "Confirm consumption of a .vibe peer message.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"message_id": map[string]any{"type": "integer"},
+					"consumer":   map[string]any{"type": "string"},
+				},
+				"required": []string{"message_id"},
+			},
+		},
+		{
+			"name":        "list_worker_events",
+			"description": "List recent high-signal worker lifecycle and diagnostic events (wakes, peer replies, driver errors, stalls, WS disconnects) without SSHing to workers.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worker_id": map[string]any{"type": "string"},
+					"limit":     map[string]any{"type": "integer"},
+				},
+			},
 		},
 	}
 }
