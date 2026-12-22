@@ -286,6 +286,22 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/worker-events"+q, nil)
 
+	case "put_knowledge":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/vibe/knowledge", args)
+
+	case "list_knowledge":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/knowledge", nil)
+
+	case "get_transcript":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks/"+id+"/transcript", nil)
+
+	case "get_vibe_agents_md":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/agents.md", nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -671,6 +687,38 @@ func toolDefinitions() []map[string]any {
 					"limit":     map[string]any{"type": "integer"},
 				},
 			},
+		},
+		{
+			"name":        "put_knowledge",
+			"description": "Store persistent shared knowledge in .vibe/knowledge synced across all machines.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"key":    map[string]any{"type": "string"},
+					"value":  map[string]any{"type": "string"},
+					"author": map[string]any{"type": "string"},
+				},
+				"required": []string{"key", "value"},
+			},
+		},
+		{
+			"name":        "list_knowledge",
+			"description": "List all persistent shared knowledge entries in .vibe/knowledge.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "get_transcript",
+			"description": "Inspect the normalized cross-provider conversation transcript for a task.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"task_id": map[string]any{"type": "string"}},
+				"required":   []string{"task_id"},
+			},
+		},
+		{
+			"name":        "get_vibe_agents_md",
+			"description": "Get the current minified .vibe/AGENTS.md shared context.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
 }
