@@ -302,6 +302,25 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "get_vibe_agents_md":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/agents.md", nil)
 
+	case "integrate_tasks":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/integrations", args)
+
+	case "intervene_task":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/intervene", args)
+
+	case "intake_issue":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/intake/issue", args)
+
+	case "create_workflow":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/workflows", args)
+
+	case "list_workflows":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/workflows", nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -718,6 +737,72 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "get_vibe_agents_md",
 			"description": "Get the current minified .vibe/AGENTS.md shared context.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "integrate_tasks",
+			"description": "Combine multiple parallel task branches into a single integration task that runs integrated tests and verifies exact HEAD SHA before merge.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":         map[string]any{"type": "string"},
+					"task_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"base_branch":   map[string]any{"type": "string"},
+					"required_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"test_command":  map[string]any{"type": "string"},
+				},
+				"required": []string{"task_ids"},
+			},
+		},
+		{
+			"name":        "intervene_task",
+			"description": "Human-in-the-loop intervention on a task: action='answer'|'steer'|'reassign'|'retry'|'approve'.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id":       map[string]any{"type": "string"},
+					"action":        map[string]any{"type": "string", "enum": []string{"answer", "steer", "reassign", "retry", "approve"}},
+					"message":       map[string]any{"type": "string"},
+					"reassign_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"model":         map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id", "action"},
+			},
+		},
+		{
+			"name":        "intake_issue",
+			"description": "Autonomously turn a GitHub issue into an orchestrated Hydra task.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"number":        map[string]any{"type": "integer"},
+					"title":         map[string]any{"type": "string"},
+					"body":          map[string]any{"type": "string"},
+					"repo":          map[string]any{"type": "string"},
+					"required_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"title"},
+			},
+		},
+		{
+			"name":        "create_workflow",
+			"description": "Subscribe an event-driven workflow rule (e.g. on DEPLOYMENT_FAILED, TASK_FAILED, COOLDOWN_REQUEUE, ISSUE_OPENED, NEEDS_INPUT).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":            map[string]any{"type": "string"},
+					"event_type":      map[string]any{"type": "string"},
+					"target_worker":   map[string]any{"type": "string"},
+					"target_tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"action":          map[string]any{"type": "string", "enum": []string{"dispatch_task", "send_message", "wake"}},
+					"prompt_template": map[string]any{"type": "string"},
+				},
+				"required": []string{"event_type", "action"},
+			},
+		},
+		{
+			"name":        "list_workflows",
+			"description": "List all registered event-driven workflow rules.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
