@@ -321,6 +321,23 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "list_workflows":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/workflows", nil)
 
+	case "list_checkpoints":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks/"+id+"/checkpoints", nil)
+
+	case "handoff_task":
+		id, _ := args["task_id"].(string)
+		if id == "" {
+			return "task_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/tasks/"+id+"/handoff-provider", args)
+
+	case "check_file_collisions":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/collisions", nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -803,6 +820,35 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "list_workflows",
 			"description": "List all registered event-driven workflow rules.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "list_checkpoints",
+			"description": "List all durable git recovery checkpoints recorded for a task (cooldown, stall, crash, submitted, manual).",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"task_id": map[string]any{"type": "string"}},
+				"required":   []string{"task_id"},
+			},
+		},
+		{
+			"name":        "handoff_task",
+			"description": "Perform a provider-independent conversation and code handoff to another provider/tags/model, preserving transcript and git checkpoint.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"task_id":       map[string]any{"type": "string"},
+					"target_tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"target_model":  map[string]any{"type": "string"},
+					"note":          map[string]any{"type": "string"},
+					"from_provider": map[string]any{"type": "string"},
+				},
+				"required": []string{"task_id"},
+			},
+		},
+		{
+			"name":        "check_file_collisions",
+			"description": "Detect active file reservation overlaps and concurrent edits across in-flight tasks.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
