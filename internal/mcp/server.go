@@ -338,6 +338,34 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "check_file_collisions":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/collisions", nil)
 
+	case "record_decision":
+		if _, ok := args["category"]; !ok {
+			args["category"] = "decision"
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/vibe/knowledge", args)
+
+	case "search_memory":
+		var qp []string
+		for _, k := range []string{"category", "status", "tag", "q"} {
+			if v, _ := args[k].(string); v != "" {
+				qp = append(qp, k+"="+v)
+			}
+		}
+		qs := ""
+		if len(qp) > 0 {
+			qs = "?" + strings.Join(qp, "&")
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/vibe/knowledge"+qs, nil)
+
+	case "get_fleet_capacity":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/routing/capacity", nil)
+
+	case "recommend_worker":
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/routing/recommend", args)
+
+	case "get_intervention_inbox":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/inbox", nil)
+
 	case "list_tasks":
 		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/tasks", nil)
 
@@ -849,6 +877,59 @@ func toolDefinitions() []map[string]any {
 		{
 			"name":        "check_file_collisions",
 			"description": "Detect active file reservation overlaps and concurrent edits across in-flight tasks.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "record_decision",
+			"description": "Record a shared Architectural Decision Record (ADR) or project memory entry synced across all workers.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"key":        map[string]any{"type": "string"},
+					"value":      map[string]any{"type": "string"},
+					"category":   map[string]any{"type": "string", "enum": []string{"decision", "architecture", "convention", "gotcha", "fact"}},
+					"status":     map[string]any{"type": "string", "enum": []string{"PROPOSED", "ACCEPTED", "SUPERSEDED"}},
+					"rationale":  map[string]any{"type": "string"},
+					"supersedes": map[string]any{"type": "string"},
+					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"author":     map[string]any{"type": "string"},
+				},
+				"required": []string{"key", "value"},
+			},
+		},
+		{
+			"name":        "search_memory",
+			"description": "Search shared architectural decisions and project memory by category, status, tag, or free-text query.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"category": map[string]any{"type": "string"},
+					"status":   map[string]any{"type": "string"},
+					"tag":      map[string]any{"type": "string"},
+					"q":        map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "get_fleet_capacity",
+			"description": "Inspect fleet subscription capacity, token consumption, spend limits, and worker health telemetry.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "recommend_worker",
+			"description": "Intelligently score and rank eligible workers by remaining budget/token capacity, cooldown history, and routing policy.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"required_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"complexity":    map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
+					"policy":        map[string]any{"type": "string", "enum": []string{"balanced", "cheapest", "highest_capacity"}},
+				},
+			},
+		},
+		{
+			"name":        "get_intervention_inbox",
+			"description": "Fetch the prioritized Intervention Inbox of tasks needing human attention (NEEDS_INPUT, FAILED, awaiting merge, merge conflicts, file collisions).",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
