@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -54,5 +56,29 @@ func TestDispatchSchemasAdvertiseTargetFilesAndVerifyCommand(t *testing.T) {
 	}
 	if !seen["dispatch_task"] || !seen["dispatch_dag"] {
 		t.Fatalf("missing expected dispatch tools in tools/list: %+v", seen)
+	}
+}
+
+func TestListWorkerEventsToolAndMCPHeader(t *testing.T) {
+	var gotClientHeader, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotClientHeader = r.Header.Get("X-Hydra-Client")
+		gotPath = r.URL.RequestURI()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"events":[{"id":1,"worker_id":"prime-agy","kind":"peer_reply_sent","message":"ok"}]}`))
+	}))
+	defer ts.Close()
+
+	srv := NewServer(ts.URL, "tok")
+	req := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_worker_events","arguments":{"worker_id":"prime-agy","limit":5}}}` + "\n"
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), bytes.NewBufferString(req), &out); err != nil {
+		t.Fatalf("serve stdio: %v", err)
+	}
+	if gotClientHeader != "mcp" {
+		t.Fatalf("expected X-Hydra-Client=mcp, got %q", gotClientHeader)
+	}
+	if gotPath != "/api/v1/worker-events?worker_id=prime-agy&limit=5" {
+		t.Fatalf("unexpected request URI: %q", gotPath)
 	}
 }
