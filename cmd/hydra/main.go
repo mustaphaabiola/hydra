@@ -3,8 +3,15 @@ package main
 import (
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/logging"
+	"github.com/mustaphaabiola/hydra/internal/state"
+	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 var version = buildinfo.Version + "+" + buildinfo.Commit()
@@ -15,8 +22,11 @@ func main() {
 		os.Exit(2)
 	}
 	sub := os.Args[1]
+	args := os.Args[2:]
 
 	switch sub {
+	case "end", "stop":
+		runEnd(args)
 	case "version", "--version", "-v":
 		fmt.Printf("hydra %s\n", version)
 	default:
@@ -36,6 +46,75 @@ Usage:
   hydra mcp    [flags]   Start the thin MCP stdio server (auto-reads hub.json)
   hydra logs   [name]    Print logs (default: hub; or pass worker-<id>)
   hydra version          Print version and build commit`)
+}
+
+func daemonize(subcmd string, origArgs []string) {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Fatalf("locate hydra executable: %v", err)
+	}
+	childArgs := append([]string{subcmd, "--foreground"}, origArgs...)
+	cmd := exec.Command(exe, childArgs...)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		log.Fatalf("start background hydra %s: %v", subcmd, err)
+	}
+	pid := cmd.Process.Pid
+	_ = state.RecordProcess(state.ProcessRecord{
+		Role:      subcmd,
+		PID:       pid,
+		StartedAt: time.Now().UTC(),
+		LogPath:   filepath.Join(logging.DefaultLogDir(), subcmd+".log"),
+	})
+
+	if subcmd == "hub" {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if info, err := state.LoadHubInfo(); err == nil && info.PID == pid {
+				joinCode := state.EncodeJoinCode(*info)
+				fmt.Fprintf(os.Stderr, "hydra hub v%s running in background (pid %d)\n", version, pid)
+				fmt.Fprintf(os.Stderr, "ready at %s (dashboard: %s/)\n", info.HubURL, info.HubURL)
+				fmt.Fprintf(os.Stderr, "pair remote worker: hydra join %s\n", joinCode)
+				fmt.Fprintf(os.Stderr, "logs: hydra logs | stop: hydra end\n")
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		fmt.Fprintf(os.Stderr, "hydra hub v%s started in background (pid %d; logs: hydra logs; stop: hydra end)\n", version, pid)
+		return
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	fmt.Fprintf(os.Stderr, "hydra worker v%s running in background (pid %d; logs: hydra logs; stop: hydra end)\n", version, pid)
+}
+
+func runEnd(args []string) {
+	filter := ""
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "hub", "worker":
+			filter = strings.ToLower(strings.TrimSpace(args[0]))
+		case "all", "":
+			filter = ""
+		default:
+			fmt.Fprintln(os.Stderr, "Usage: hydra end [hub|worker]")
+			os.Exit(2)
+		}
+	}
+	stopped, err := state.StopProcesses(filter)
+	if err != nil {
+		log.Fatalf("stop hydra processes: %v", err)
+	}
+	if len(stopped) == 0 {
+		fmt.Println("No running hydra processes found.")
+		return
+	}
+	for _, r := range stopped {
+		fmt.Printf("Stopped hydra %s (pid %d)\n", r.Role, r.PID)
+	}
 }
 
 func envOr(key, fallback string) string {
