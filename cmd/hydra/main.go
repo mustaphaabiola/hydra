@@ -27,6 +27,10 @@ func main() {
 	switch sub {
 	case "end", "stop":
 		runEnd(args)
+	case "join":
+		runJoin(args)
+	case "logs":
+		runLogs(args)
 	case "version", "--version", "-v":
 		fmt.Printf("hydra %s\n", version)
 	default:
@@ -154,4 +158,33 @@ func shortHostname(host string) string {
 		h = h[:i]
 	}
 	return strings.ToLower(h)
+}
+
+func runJoin(args []string) {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		fmt.Fprintln(os.Stderr, "Usage: hydra join <join-code>")
+		os.Exit(2)
+	}
+	info, err := state.DecodeJoinCode(args[0])
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if err := state.SaveHubInfo(*info); err != nil {
+		log.Fatalf("save hub.json: %v", err)
+	}
+	fmt.Printf("Paired with Hub %s (saved to %s).\nNow just run: hydra worker\n", info.HubURL, state.HubInfoPath())
+}
+
+func runLogs(args []string) {
+	name := "hub.log"
+	if len(args) > 0 && args[0] != "" {
+		name = args[0]
+		if !strings.HasSuffix(name, ".log") {
+			name += ".log"
+		}
+	}
+	p := filepath.Join(logging.DefaultLogDir(), name)
+	if err := logging.Tail(p, os.Stdout); err != nil {
+		log.Fatalf("read log %s: %v", p, err)
+	}
 }
