@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/envfile"
 	"github.com/mustaphaabiola/hydra/internal/logging"
 	"github.com/mustaphaabiola/hydra/internal/state"
+	"github.com/mustaphaabiola/hydra/internal/worker"
 	"log"
 	"os"
 	"os/exec"
@@ -158,6 +161,184 @@ func shortHostname(host string) string {
 		h = h[:i]
 	}
 	return strings.ToLower(h)
+}
+
+func resolveWorkerID(baseID, host, cli string, multi bool) string {
+	if baseID == "" {
+		sh := shortHostname(host)
+		if sh == "" {
+			return cli
+		}
+		return fmt.Sprintf("%s-%s", sh, cli)
+	}
+	if multi {
+		return fmt.Sprintf("%s-%s", baseID, cli)
+	}
+	return baseID
+}
+
+func resolveWorkerTags(baseTags []string, host, cli string, multi bool) []string {
+	var tags []string
+	seen := make(map[string]bool)
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		k := strings.ToLower(t)
+		if t == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		tags = append(tags, t)
+	}
+	if len(baseTags) == 0 {
+		add(cli)
+	} else {
+		for _, t := range baseTags {
+			add(t)
+		}
+		if multi {
+			add(cli)
+		}
+	}
+	add(shortHostname(host))
+	return tags
+}
+
+type workerRunOpts struct {
+	CLIs              []string
+	BaseWorkerID      string
+	HubURL            string
+	AuthToken         string
+	Binary            string
+	BaseTags          []string
+	RepoURL           string
+	WorkDir           string
+	HeartbeatInterval time.Duration
+	PollInterval      time.Duration
+	LogFile           string
+	LoadedEnv         []string
+}
+
+type spawnedWorker struct {
+	WorkerID string
+	CLI      string
+	LogPath  string
+	CloseLog func()
+	Config   worker.Config
+	Logger   *log.Logger
+}
+
+func runWorkerSupervised(ctx context.Context, w *spawnedWorker) {
+	const (
+		minBackoff = 2 * time.Second
+		maxBackoff = 30 * time.Second
+	)
+	backoff := minBackoff
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		started := time.Now()
+		err := func() (runErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					runErr = fmt.Errorf("panic: %v", r)
+				}
+			}()
+			return worker.NewListener(w.Config).Run(ctx)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) > 30*time.Second {
+			backoff = minBackoff
+		}
+		w.Logger.Printf("worker %s exited (%v); auto-restarting in %s", w.WorkerID, err, backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func prepareWorkers(opts workerRunOpts) ([]*spawnedWorker, error) {
+	host, _ := os.Hostname()
+	multi := len(opts.CLIs) > 1
+
+	var sharedLogger *log.Logger
+	var sharedLogPath string
+	var sharedClose func()
+	if opts.LogFile != "" {
+		var err error
+		sharedLogger, sharedLogPath, sharedClose, err = logging.Open(opts.LogFile, "worker.log")
+		if err != nil {
+			return nil, fmt.Errorf("open log: %w", err)
+		}
+	}
+
+	out := make([]*spawnedWorker, 0, len(opts.CLIs))
+	for i, cli := range opts.CLIs {
+		wid := resolveWorkerID(opts.BaseWorkerID, host, cli, multi)
+		tags := resolveWorkerTags(opts.BaseTags, host, cli, multi)
+
+		var lgr *log.Logger
+		var logPath string
+		var closeFn func()
+		if sharedLogger != nil {
+			lgr = sharedLogger
+			logPath = sharedLogPath
+			if i == 0 {
+				closeFn = sharedClose
+			} else {
+				closeFn = func() {}
+			}
+		} else {
+			var err error
+			lgr, logPath, closeFn, err = logging.Open("", fmt.Sprintf("worker-%s.log", wid))
+			if err != nil {
+				for _, sw := range out {
+					sw.CloseLog()
+				}
+				return nil, fmt.Errorf("open log for %s: %w", wid, err)
+			}
+		}
+
+		if len(opts.LoadedEnv) > 0 {
+			lgr.Printf("loaded env from %s", strings.Join(opts.LoadedEnv, ", "))
+		}
+
+		bin := ""
+		if !multi {
+			bin = opts.Binary
+		}
+		cfg := worker.Config{
+			WorkerID:          wid,
+			Hostname:          host,
+			HubURL:            opts.HubURL,
+			AuthToken:         opts.AuthToken,
+			CLI:               cli,
+			Binary:            bin,
+			Tags:              tags,
+			RepoURL:           opts.RepoURL,
+			WorkDir:           envfile.ExpandHome(opts.WorkDir),
+			HeartbeatInterval: opts.HeartbeatInterval,
+			PollInterval:      opts.PollInterval,
+			Logger:            lgr,
+		}
+		out = append(out, &spawnedWorker{
+			WorkerID: wid,
+			CLI:      cli,
+			LogPath:  logPath,
+			CloseLog: closeFn,
+			Config:   cfg,
+			Logger:   lgr,
+		})
+	}
+	return out, nil
 }
 
 func runJoin(args []string) {
