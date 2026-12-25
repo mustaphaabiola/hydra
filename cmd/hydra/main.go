@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/driver"
 	"github.com/mustaphaabiola/hydra/internal/envfile"
 	"github.com/mustaphaabiola/hydra/internal/logging"
 	"github.com/mustaphaabiola/hydra/internal/state"
@@ -11,8 +13,10 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -34,6 +38,8 @@ func main() {
 		runJoin(args)
 	case "logs":
 		runLogs(args)
+	case "worker":
+		runWorker(args)
 	case "version", "--version", "-v":
 		fmt.Printf("hydra %s\n", version)
 	default:
@@ -354,6 +360,109 @@ func runJoin(args []string) {
 		log.Fatalf("save hub.json: %v", err)
 	}
 	fmt.Printf("Paired with Hub %s (saved to %s).\nNow just run: hydra worker\n", info.HubURL, state.HubInfoPath())
+}
+
+func runWorker(args []string) {
+	loaded := envfile.LoadDefault(envfile.ExtractEnvFlag(args))
+
+	fs := flag.NewFlagSet("worker", flag.ExitOnError)
+	_ = fs.String("env", "", "Optional path to .env file")
+	joinCode := fs.String("join", "", "Optional join code from `hydra hub` (auto-saves hub.json)")
+	workerID := fs.String("worker-id", envOr("HYDRA_WORKER_ID", ""), "Unique worker ID (defaults to hostname-cli)")
+	hubURL := fs.String("hub", envOr("HYDRA_HUB_URL", ""), "Hub HTTP URL (auto-read from hub.json if unset)")
+	token := fs.String("token", envOr("HYDRA_TOKEN", ""), "Bearer auth token (auto-read from hub.json if unset)")
+	cliKind := fs.String("cli", envOr("HYDRA_CLI", "auto"), "Agent CLI driver(s): auto (all detected on PATH), codex, claude, agy, generic, or comma-separated")
+	binary := fs.String("binary", envOr("HYDRA_CLI_BINARY", ""), "Optional override path to CLI binary")
+	tagsCSV := fs.String("tags", envOr("HYDRA_TAGS", ""), "Comma-separated capability tags")
+	repoURL := fs.String("repo-url", envOr("HYDRA_REPO_URL", ""), "Optional static git remote URL (otherwise resolved per-task from Hub)")
+	workDir := fs.String("workdir", envOr("HYDRA_WORKDIR", state.DefaultWorkDir()), "Local directory for task checkouts")
+	hbSec := fs.Int("heartbeat-seconds", 15, "Heartbeat interval in seconds")
+	pollSec := fs.Int("poll-seconds", 2, "Task claim poll interval in seconds")
+	logFile := fs.String("log-file", envOr("HYDRA_LOG_FILE", ""), "Log file path (default ~/.local/state/hydra/worker-<id>.log; '-' for stderr)")
+	foreground := fs.Bool("foreground", envBool("HYDRA_FOREGROUND", false), "Run in foreground instead of detaching to background")
+	_ = fs.Parse(args)
+
+	if !*foreground && *logFile != "-" {
+		daemonize("worker", args)
+		return
+	}
+	_ = state.RecordProcess(state.ProcessRecord{Role: "worker", PID: os.Getpid(), StartedAt: time.Now().UTC()})
+	defer state.RemoveProcess(os.Getpid())
+
+	if *joinCode != "" {
+		info, err := state.DecodeJoinCode(*joinCode)
+		if err != nil {
+			log.Fatalf("%v", err)
+		}
+		_ = state.SaveHubInfo(*info)
+		if *hubURL == "" {
+			*hubURL = info.HubURL
+		}
+		if *token == "" {
+			*token = info.Token
+		}
+	}
+
+	// Auto-load Hub URL & token from ~/.local/state/hydra/hub.json if not explicitly provided.
+	if *hubURL == "" || *token == "" {
+		if info, err := state.LoadHubInfo(); err == nil {
+			if *hubURL == "" {
+				if info.LocalURL != "" && info.PID > 0 {
+					*hubURL = info.LocalURL
+				} else {
+					*hubURL = info.HubURL
+				}
+			}
+			if *token == "" {
+				*token = info.Token
+			}
+		}
+	}
+	if *hubURL == "" {
+		log.Fatalf("no Hub configured: start `hydra hub` locally, copy %s over SSH, or run `hydra join <code>`", state.HubInfoPath())
+	}
+
+	clis := driver.ResolveCLIs(*cliKind, nil)
+	if len(clis) == 0 {
+		log.Fatalf("no supported agent CLIs (%s) found on PATH; install one or pass --cli generic --binary <path>", strings.Join(driver.KnownCLIs, ", "))
+	}
+
+	workers, err := prepareWorkers(workerRunOpts{
+		CLIs:              clis,
+		BaseWorkerID:      *workerID,
+		HubURL:            *hubURL,
+		AuthToken:         *token,
+		Binary:            *binary,
+		BaseTags:          parseCSVTags(*tagsCSV),
+		RepoURL:           *repoURL,
+		WorkDir:           *workDir,
+		HeartbeatInterval: time.Duration(*hbSec) * time.Second,
+		PollInterval:      time.Duration(*pollSec) * time.Second,
+		LogFile:           *logFile,
+		LoadedEnv:         loaded,
+	})
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	for _, sw := range workers {
+		defer sw.CloseLog()
+		if sw.LogPath != "stderr" {
+			fmt.Fprintf(os.Stderr, "hydra worker %s connected to %s (cli=%s logs: %s)\n", sw.WorkerID, *hubURL, sw.CLI, sw.LogPath)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var wg sync.WaitGroup
+	for _, sw := range workers {
+		wg.Add(1)
+		go func(w *spawnedWorker) {
+			defer wg.Done()
+			runWorkerSupervised(ctx, w)
+		}(sw)
+	}
+	wg.Wait()
 }
 
 func runLogs(args []string) {
