@@ -4,15 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/mustaphaabiola/hydra/internal/buildinfo"
-	"github.com/mustaphaabiola/hydra/internal/driver"
-	"github.com/mustaphaabiola/hydra/internal/envfile"
-	"github.com/mustaphaabiola/hydra/internal/github"
-	"github.com/mustaphaabiola/hydra/internal/hub"
-	"github.com/mustaphaabiola/hydra/internal/logging"
-	"github.com/mustaphaabiola/hydra/internal/state"
-	"github.com/mustaphaabiola/hydra/internal/store"
-	"github.com/mustaphaabiola/hydra/internal/worker"
 	"log"
 	"net/http"
 	"os"
@@ -23,6 +14,17 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mustaphaabiola/hydra/internal/buildinfo"
+	"github.com/mustaphaabiola/hydra/internal/driver"
+	"github.com/mustaphaabiola/hydra/internal/envfile"
+	"github.com/mustaphaabiola/hydra/internal/github"
+	"github.com/mustaphaabiola/hydra/internal/hub"
+	"github.com/mustaphaabiola/hydra/internal/logging"
+	"github.com/mustaphaabiola/hydra/internal/mcp"
+	"github.com/mustaphaabiola/hydra/internal/state"
+	"github.com/mustaphaabiola/hydra/internal/store"
+	"github.com/mustaphaabiola/hydra/internal/worker"
 )
 
 var version = buildinfo.Version + "+" + buildinfo.Commit()
@@ -36,16 +38,18 @@ func main() {
 	args := os.Args[2:]
 
 	switch sub {
+	case "hub":
+		runHub(args)
+	case "worker":
+		runWorker(args)
 	case "end", "stop":
 		runEnd(args)
+	case "mcp":
+		runMCP(args)
 	case "join":
 		runJoin(args)
 	case "logs":
 		runLogs(args)
-	case "worker":
-		runWorker(args)
-	case "hub":
-		runHub(args)
 	case "version", "--version", "-v":
 		fmt.Printf("hydra %s\n", version)
 	default:
@@ -654,6 +658,39 @@ func runWorker(args []string) {
 		}(sw)
 	}
 	wg.Wait()
+}
+
+func runMCP(args []string) {
+	_ = envfile.LoadDefault(envfile.ExtractEnvFlag(args))
+
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	_ = fs.String("env", "", "Optional path to .env file")
+	hubURL := fs.String("hub", envOr("HYDRA_HUB_URL", ""), "Hub HTTP URL (auto-read from hub.json if unset)")
+	token := fs.String("token", envOr("HYDRA_TOKEN", ""), "Bearer auth token (auto-read from hub.json if unset)")
+	_ = fs.Parse(args)
+
+	if *hubURL == "" || *token == "" {
+		if info, err := state.LoadHubInfo(); err == nil {
+			if *hubURL == "" {
+				if info.LocalURL != "" {
+					*hubURL = info.LocalURL
+				} else {
+					*hubURL = info.HubURL
+				}
+			}
+			if *token == "" {
+				*token = info.Token
+			}
+		}
+	}
+	if *hubURL == "" {
+		*hubURL = "http://127.0.0.1:7337"
+	}
+
+	srv := mcp.NewServer(*hubURL, *token)
+	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+		log.Fatalf("mcp server error: %v", err)
+	}
 }
 
 func runLogs(args []string) {
