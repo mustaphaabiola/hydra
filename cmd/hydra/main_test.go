@@ -1,8 +1,10 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolveWorkerIDAndTags(t *testing.T) {
@@ -47,5 +49,41 @@ func TestParseCSVTagsAndEnvBool(t *testing.T) {
 	t.Setenv("HYDRA_TEST_BOOL", "")
 	if !envBool("HYDRA_TEST_BOOL", true) {
 		t.Fatalf("expected fallback true")
+	}
+}
+
+func TestPrepareWorkersMultiCLI(t *testing.T) {
+	dir := t.TempDir()
+	workers, err := prepareWorkers(workerRunOpts{
+		CLIs:              []string{"codex", "claude", "agy"},
+		BaseWorkerID:      "box",
+		HubURL:            "http://127.0.0.1:7337",
+		AuthToken:         "secret",
+		BaseTags:          []string{"mac"},
+		WorkDir:           filepath.Join(dir, "ws"),
+		HeartbeatInterval: time.Second,
+		PollInterval:      time.Second,
+		LogFile:           "-",
+	})
+	if err != nil {
+		t.Fatalf("prepareWorkers: %v", err)
+	}
+	defer func() {
+		for _, w := range workers {
+			w.CloseLog()
+		}
+	}()
+
+	if len(workers) != 3 {
+		t.Fatalf("expected 3 workers, got %d", len(workers))
+	}
+	wantIDs := []string{"box-codex", "box-claude", "box-agy"}
+	for i, w := range workers {
+		if w.WorkerID != wantIDs[i] {
+			t.Fatalf("worker[%d].WorkerID = %q, want %q", i, w.WorkerID, wantIDs[i])
+		}
+		if w.LogPath != "stderr" {
+			t.Fatalf("worker[%d].LogPath = %q, want stderr", i, w.LogPath)
+		}
 	}
 }
