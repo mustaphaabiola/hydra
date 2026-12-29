@@ -1,0 +1,10 @@
+{
+  "name": "hydra-orchestrator",
+  "version": "1.0.0",
+  "description": "Portable multi-agent orchestrator plugin for Codex CLI, Claude Code, and Antigravity (agy).",
+  "license": "Apache-2.0",
+  "skills": [
+    ".claude/skills/hydra-orchestrator"
+  ],
+  "mcpServers": "./.mcp.json"
+}
