@@ -102,6 +102,80 @@ func (g *GitWorkspace) Prepare(ctx context.Context, workerID string, task *proto
 	return wsPath, branch, nil
 }
 
+// PrepareReadOnly checks out an isolated, clean detached HEAD at the exact pinned SHA
+// (or branch tip for review) without creating a branch or allowing commits/pushes.
+func (g *GitWorkspace) PrepareReadOnly(ctx context.Context, workerID string, task *protocol.Task) (string, error) {
+	repoURL := g.RepoURL
+	if repoURL == "" {
+		if task.RepoURL != "" {
+			repoURL = task.RepoURL
+		} else if task.Repo != "" {
+			repoURL = "https://github.com/" + strings.Trim(task.Repo, "/") + ".git"
+		}
+	}
+	if repoURL == "" {
+		wsPath := filepath.Join(g.WorkDir, "scratch-ro", task.ID)
+		if err := os.MkdirAll(wsPath, 0o755); err != nil {
+			return "", err
+		}
+		return wsPath, nil
+	}
+
+	repoSlug := "default"
+	if task.Repo != "" {
+		repoSlug = strings.ReplaceAll(strings.Trim(task.Repo, "/"), "/", "_")
+	}
+	baseDir := filepath.Join(g.WorkDir, repoSlug+"-ro")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return "", err
+	}
+
+	wsPath := filepath.Join(baseDir, task.ID)
+	if _, statErr := os.Stat(filepath.Join(wsPath, ".git")); statErr != nil {
+		if _, err := runGit(ctx, baseDir, "clone", repoURL, wsPath); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := runGit(ctx, wsPath, "fetch", "origin", "--prune"); err != nil {
+			return "", err
+		}
+	}
+
+	// Ensure clean working tree before checking out the pinned target SHA.
+	_, _ = runGit(ctx, wsPath, "reset", "--hard")
+	_, _ = runGit(ctx, wsPath, "clean", "-fd")
+
+	baseBranch := task.BaseBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+
+	targetRef := ""
+	if task.PinnedSHA != "" {
+		targetRef = task.PinnedSHA
+	} else if task.LastCommitSHA != "" {
+		targetRef = task.LastCommitSHA
+	} else if task.Branch != "" {
+		targetRef = "origin/" + task.Branch
+	} else {
+		targetRef = "origin/" + baseBranch
+	}
+
+	if _, err := runGit(ctx, wsPath, "checkout", "--detach", targetRef); err != nil {
+		// Try fetching the specific ref or falling back to origin/baseBranch if ref isn't local yet.
+		_, _ = runGit(ctx, wsPath, "fetch", "origin", targetRef)
+		if _, err2 := runGit(ctx, wsPath, "checkout", "--detach", targetRef); err2 != nil {
+			if task.Branch != "" {
+				if _, err3 := runGit(ctx, wsPath, "checkout", "--detach", "origin/"+task.Branch); err3 == nil {
+					return wsPath, nil
+				}
+			}
+			return "", fmt.Errorf("checkout read-only ref %q: %w", targetRef, err2)
+		}
+	}
+	return wsPath, nil
+}
+
 // DiffSummary returns a compact diff stat against origin/<baseBranch> for reviewer context.
 func (g *GitWorkspace) DiffSummary(ctx context.Context, wsPath, baseBranch string) string {
 	if baseBranch == "" {

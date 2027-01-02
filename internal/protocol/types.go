@@ -91,6 +91,8 @@ const (
 	StageImplement StageKind = "implement"
 	StageReview    StageKind = "review"
 	StageMerge     StageKind = "merge"
+	StageAudit     StageKind = "audit"
+	StagePlan      StageKind = "plan"
 )
 
 // PipelineStage defines one stage in a multi-stage task pipeline.
@@ -132,6 +134,9 @@ type Worker struct {
 	Profile          string       `json:"profile,omitempty"`
 	Version          string       `json:"version,omitempty"`
 	SubscriptionTier string       `json:"subscription_tier,omitempty"`
+	ProviderAccount  string       `json:"provider_account,omitempty"`
+	MaxSlots         int          `json:"max_slots,omitempty"`
+	Capabilities     []string     `json:"capabilities,omitempty"`
 	MaxSpendUSD      float64      `json:"max_spend_usd,omitempty"`
 	SpentUSD         float64      `json:"spent_usd,omitempty"`
 	MaxTokens        int64        `json:"max_tokens,omitempty"`
@@ -197,6 +202,22 @@ type Task struct {
 	LastError             string          `json:"last_error,omitempty"`
 	SessionID             string          `json:"session_id,omitempty"`
 	NeedsRebase           bool            `json:"needs_rebase,omitempty"`
+	ObjectiveID           string          `json:"objective_id,omitempty"`
+	ObjectiveRevision     int             `json:"objective_revision,omitempty"`
+	Attempt               int             `json:"attempt,omitempty"`
+	ReviewPolicy          string          `json:"review_policy,omitempty"`
+	ReviewMethod          string          `json:"review_method,omitempty"`
+	ReviewProvider        string          `json:"review_provider,omitempty"`
+	ReviewModel           string          `json:"review_model,omitempty"`
+	ReviewThreadID        string          `json:"review_thread_id,omitempty"`
+	ReviewChildID         string          `json:"review_child_id,omitempty"`
+	ReviewCrossProvider   bool            `json:"review_cross_provider,omitempty"`
+	PinnedSHA             string          `json:"pinned_sha,omitempty"`
+	ReadOnly              bool            `json:"read_only,omitempty"`
+	AllowedReviewerID     string          `json:"allowed_reviewer_id,omitempty"`
+	StructuredOutput      string          `json:"structured_output,omitempty"`
+	TestEvidence          string          `json:"test_evidence,omitempty"`
+	AcceptanceCriteria    []string        `json:"acceptance_criteria,omitempty"`
 	CreatedAt             time.Time       `json:"created_at"`
 	UpdatedAt             time.Time       `json:"updated_at"`
 }
@@ -242,11 +263,14 @@ type TaskEvent struct {
 // --- API Request / Response DTOs ---
 
 type RegisterWorkerRequest struct {
-	WorkerID      string   `json:"worker_id"`
-	Hostname      string   `json:"hostname"`
-	SupportedCLIs []string `json:"supported_clis"`
-	Tags          []string `json:"tags"`
-	Version       string   `json:"version,omitempty"`
+	WorkerID        string   `json:"worker_id"`
+	Hostname        string   `json:"hostname"`
+	SupportedCLIs   []string `json:"supported_clis"`
+	Tags            []string `json:"tags"`
+	Version         string   `json:"version,omitempty"`
+	ProviderAccount string   `json:"provider_account,omitempty"`
+	MaxSlots        int      `json:"max_slots,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
 }
 
 type HeartbeatRequest struct {
@@ -280,8 +304,14 @@ type DispatchTaskRequest struct {
 	DependsOn        []string        `json:"depends_on,omitempty"`
 	TargetFiles      []string        `json:"target_files,omitempty"`
 	VerifyCommand    string          `json:"verify_command,omitempty"`
-	IntegrationOf    []string        `json:"integration_of,omitempty"`
-	SourceIssue      int             `json:"source_issue,omitempty"`
+	IntegrationOf      []string        `json:"integration_of,omitempty"`
+	SourceIssue        int             `json:"source_issue,omitempty"`
+	ObjectiveID        string          `json:"objective_id,omitempty"`
+	ObjectiveRevision  int             `json:"objective_revision,omitempty"`
+	ReviewPolicy       string          `json:"review_policy,omitempty"`
+	PinnedSHA          string          `json:"pinned_sha,omitempty"`
+	ReadOnly           bool            `json:"read_only,omitempty"`
+	AcceptanceCriteria []string        `json:"acceptance_criteria,omitempty"`
 }
 
 // DAGTaskSpec defines one node in an atomic multi-task DAG dispatch.
@@ -359,6 +389,12 @@ type WorkerSignalRequest struct {
 	RetryAfter       *time.Time    `json:"retry_after,omitempty"`
 	Review           *ReviewResult `json:"review,omitempty"`
 	Failed           bool          `json:"failed,omitempty"`
+	Attempt          int           `json:"attempt,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	ThreadID         string        `json:"thread_id,omitempty"`
+	ChildID          string        `json:"child_id,omitempty"`
+	ReviewMethod     string        `json:"review_method,omitempty"`
+	StructuredOutput string        `json:"structured_output,omitempty"`
 }
 
 type SteerTaskRequest struct {

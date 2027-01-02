@@ -50,6 +50,8 @@ func main() {
 		runJoin(args)
 	case "logs":
 		runLogs(args)
+	case "objective", "obj":
+		runObjective(args)
 	case "version", "--version", "-v":
 		fmt.Printf("hydra %s\n", version)
 	default:
@@ -66,8 +68,9 @@ Usage:
   hydra worker [flags]   Start Remote Worker Listener(s) in the background (--foreground to stay attached)
   hydra end    [hub|worker] Stop background hydra hub and/or worker processes on this machine
   hydra join   <code>    Pair this machine to a remote Hub (saves ~/.local/state/hydra/hub.json)
-  hydra mcp    [flags]   Start the thin MCP stdio server (auto-reads hub.json)
-  hydra logs   [name]    Print logs (default: hub; or pass worker-<id>)
+  hydra mcp       [flags]   Start the thin MCP stdio server (auto-reads hub.json)
+  hydra objective <cmd>     Manage durable Hub-owned objectives (start|list|status|events|pause|resume|steer|cancel)
+  hydra logs      [name]    Print logs (default: hub; or pass worker-<id>)
   hydra version          Print version and build commit`)
 }
 

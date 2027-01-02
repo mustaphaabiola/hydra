@@ -24,13 +24,15 @@ import (
 )
 
 type Config struct {
-	AuthToken     string
-	WebhookSecret string
-	DefaultRepo   string
-	LeaseDuration time.Duration
-	PollInterval  time.Duration
-	Logger        *log.Logger
-	GitHub        github.Client
+	AuthToken          string
+	WebhookSecret      string
+	DefaultRepo        string
+	LeaseDuration      time.Duration
+	PollInterval       time.Duration
+	Logger             *log.Logger
+	GitHub             github.Client
+	Clock              func() time.Time
+	DeploymentVerifier DeploymentVerifier
 }
 
 type Server struct {
@@ -105,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/v1/tasks/", s.requireAuth(http.HandlerFunc(s.handleTaskSubroutes)))
 	mux.Handle("/api/v1/steers/ack", s.requireAuth(http.HandlerFunc(s.handleAckSteer)))
 	s.registerV2Routes(mux)
+	s.registerObjectiveRoutes(mux)
 	return mux
 }
 
@@ -617,18 +620,30 @@ func (s *Server) ProcessSignal(ctx context.Context, req protocol.WorkerSignalReq
 		return nil, err
 	}
 
+	// Attempt fencing: ignore late/stale results from expired attempts or terminal tasks.
+	if req.Attempt > 0 && task.Attempt > 0 && req.Attempt != task.Attempt {
+		_ = s.store.AppendEvent(ctx, task.ID, "STALE_ATTEMPT_IGNORED", req.WorkerID,
+			fmt.Sprintf("ignored signal %s from expired attempt %d (current attempt %d)", req.Signal, req.Attempt, task.Attempt))
+		return task, nil
+	}
+	if task.State.IsTerminal() {
+		_ = s.store.AppendEvent(ctx, task.ID, "LATE_SIGNAL_IGNORED", req.WorkerID,
+			fmt.Sprintf("ignored signal %s on terminal task (%s)", req.Signal, task.State))
+		return task, nil
+	}
+
 	// Always persist branch/commit/session updates if provided.
 	upd := store.TaskUpdate{}
 	hasUpd := false
-	if req.Branch != "" {
+	if req.Branch != "" && !task.ReadOnly {
 		upd.Branch = &req.Branch
 		hasUpd = true
 	}
-	if req.CommitSHA != "" {
+	if req.CommitSHA != "" && !task.ReadOnly {
 		upd.LastCommitSHA = &req.CommitSHA
 		hasUpd = true
 	}
-	if req.SessionID != "" {
+	if req.SessionID != "" && !task.ReadOnly {
 		upd.SessionID = &req.SessionID
 		hasUpd = true
 	}
@@ -636,7 +651,15 @@ func (s *Server) ProcessSignal(ctx context.Context, req protocol.WorkerSignalReq
 		upd.Summary = &req.Message
 		hasUpd = true
 	}
-	if len(req.ChangedFiles) > 0 {
+	if req.TestsRun != "" {
+		upd.TestEvidence = &req.TestsRun
+		hasUpd = true
+	}
+	if req.StructuredOutput != "" {
+		upd.StructuredOutput = &req.StructuredOutput
+		hasUpd = true
+	}
+	if len(req.ChangedFiles) > 0 && !task.ReadOnly {
 		files := append([]string(nil), req.ChangedFiles...)
 		upd.ChangedFiles = &files
 		hasUpd = true
@@ -666,6 +689,9 @@ func (s *Server) ProcessSignal(ctx context.Context, req protocol.WorkerSignalReq
 
 	if req.CostUSD > 0 || req.InputTokens > 0 || req.OutputTokens > 0 {
 		_ = s.store.RecordUsage(ctx, task.ID, req.WorkerID, req.CostUSD, req.InputTokens, req.OutputTokens)
+		if task.ObjectiveID != "" {
+			_ = s.store.RecordObjectiveUsage(ctx, task.ObjectiveID, req.CostUSD, req.InputTokens, req.OutputTokens)
+		}
 	}
 
 	if req.CheckpointError != "" {
@@ -763,11 +789,14 @@ func (s *Server) ProcessSignal(ctx context.Context, req protocol.WorkerSignalReq
 		return s.store.GetTask(ctx, task.ID)
 
 	case protocol.SignalSubmitted:
-		if req.Message != "" {
+		if req.Message != "" && !task.ReadOnly {
 			_ = s.store.AppendTranscript(ctx, task.ID, nonEmpty(req.Provider, req.WorkerID), "assistant", req.Message)
 		}
 		_ = s.store.ReleaseFiles(ctx, task.ID, nil)
 		stage := task.ActiveStage()
+		if stage != nil && (stage.Kind == protocol.StageAudit || stage.Kind == protocol.StagePlan) {
+			return s.handleReadOnlyStageSubmission(ctx, task, req)
+		}
 		if stage != nil && stage.Kind == protocol.StageReview {
 			return s.handleReviewSubmission(ctx, task, req)
 		}
@@ -835,6 +864,44 @@ func (s *Server) handleImplementSubmission(ctx context.Context, task *protocol.T
 	return s.advanceAfterCI(ctx, task, req.WorkerID)
 }
 
+func (s *Server) handleReadOnlyStageSubmission(ctx context.Context, task *protocol.Task, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
+	revWorker := req.WorkerID
+	prov := req.Provider
+	if prov == "" {
+		if wkr, err := s.store.GetWorker(ctx, req.WorkerID); err == nil {
+			prov = workerProvider(*wkr)
+		}
+	}
+	method := nonEmpty(req.ReviewMethod, task.ReviewMethod)
+	if method == "" {
+		method = string(protocol.ReviewMethodFreshThread)
+	}
+	upd := store.TaskUpdate{
+		ReviewedByWorkerID: &revWorker,
+		ReviewProvider:     &prov,
+		ReviewMethod:       &method,
+	}
+	if req.Model != "" {
+		upd.ReviewModel = &req.Model
+	}
+	if req.ThreadID != "" {
+		upd.ReviewThreadID = &req.ThreadID
+	}
+	if req.ChildID != "" {
+		upd.ReviewChildID = &req.ChildID
+	}
+	if req.StructuredOutput != "" {
+		upd.StructuredOutput = &req.StructuredOutput
+	}
+	if task.PinnedSHA != "" {
+		sha := task.PinnedSHA
+		upd.ReviewedCommitSHA = &sha
+	}
+	task, _ = s.store.UpdateTaskFields(ctx, task.ID, upd)
+	s.store.RecordWorkerOutcome(ctx, req.WorkerID, true)
+	return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateApproved, req.WorkerID, "read-only stage completed")
+}
+
 func (s *Server) handleReviewSubmission(ctx context.Context, task *protocol.Task, req protocol.WorkerSignalRequest) (*protocol.Task, error) {
 	rev := req.Review
 	if rev == nil || (rev.Verdict != protocol.VerdictApproved && rev.Verdict != protocol.VerdictChangesRequested) {
@@ -858,10 +925,45 @@ func (s *Server) handleReviewSubmission(ctx context.Context, task *protocol.Task
 	rounds := task.ReviewRounds + 1
 	revWorker := req.WorkerID
 	revStatus := string(rev.Verdict)
+	revProv := req.Provider
+	if revProv == "" {
+		if wkr, err := s.store.GetWorker(ctx, req.WorkerID); err == nil {
+			revProv = workerProvider(*wkr)
+		}
+	}
+	implProv := ""
+	if task.ImplementedByWorkerID != "" {
+		if iw, err := s.store.GetWorker(ctx, task.ImplementedByWorkerID); err == nil {
+			implProv = workerProvider(*iw)
+		}
+	}
+	// Never label a same-provider review as cross-provider.
+	crossProv := implProv != "" && revProv != "" && !strings.EqualFold(implProv, revProv)
+	revMethod := nonEmpty(req.ReviewMethod, task.ReviewMethod)
+	if revMethod == "" {
+		if task.ImplementedByWorkerID != "" && task.ImplementedByWorkerID != req.WorkerID {
+			revMethod = string(protocol.ReviewMethodDistinctWorker)
+		} else {
+			revMethod = string(protocol.ReviewMethodFreshThread)
+		}
+	}
+
 	upd := store.TaskUpdate{
-		ReviewedByWorkerID: &revWorker,
-		ReviewStatus:       &revStatus,
-		ReviewRounds:       &rounds,
+		ReviewedByWorkerID:  &revWorker,
+		ReviewStatus:        &revStatus,
+		ReviewRounds:        &rounds,
+		ReviewProvider:      &revProv,
+		ReviewMethod:        &revMethod,
+		ReviewCrossProvider: &crossProv,
+	}
+	if req.Model != "" {
+		upd.ReviewModel = &req.Model
+	}
+	if req.ThreadID != "" {
+		upd.ReviewThreadID = &req.ThreadID
+	}
+	if req.ChildID != "" {
+		upd.ReviewChildID = &req.ChildID
 	}
 	if rev.Verdict == protocol.VerdictApproved {
 		sha := task.LastCommitSHA
@@ -908,7 +1010,14 @@ func (s *Server) handleReviewSubmission(ctx context.Context, task *protocol.Task
 		}
 	}
 	emptySID := ""
-	task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &implIdx, SessionID: &emptySID})
+	emptyAllowed := ""
+	readOnlyFalse := false
+	task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{
+		CurrentStage:      &implIdx,
+		SessionID:         &emptySID,
+		AllowedReviewerID: &emptyAllowed,
+		ReadOnly:          &readOnlyFalse,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -929,11 +1038,27 @@ func (s *Server) advanceAfterCI(ctx context.Context, task *protocol.Task, actor 
 		switch st.Kind {
 		case protocol.StageReview:
 			// Clear machine/provider-local session_id when handing off from implement -> review.
-			task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &nextStage, SessionID: &emptySID})
+			// Pin exact commit SHA and enforce read-only isolation for the review stage.
+			ro := true
+			emptyAllowed := ""
+			emptyMethod := ""
+			pinned := task.LastCommitSHA
+			task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{
+				CurrentStage:      &nextStage,
+				SessionID:         &emptySID,
+				ReadOnly:          &ro,
+				PinnedSHA:         &pinned,
+				AllowedReviewerID: &emptyAllowed,
+				ReviewMethod:      &emptyMethod,
+			})
 			if err != nil {
 				return nil, err
 			}
-			return s.store.TransitionTask(ctx, task.ID, protocol.TaskStateReview, actor, "CI green; advancing to review")
+			t, err := s.store.TransitionTask(ctx, task.ID, protocol.TaskStateReview, actor, "CI green; advancing to review")
+			if err == nil && (t.ReviewPolicy != "" || t.ObjectiveID != "") {
+				s.reconcileReviewAssignments(ctx)
+			}
+			return t, err
 		case protocol.StageMerge:
 			task, err := s.store.UpdateTaskFields(ctx, task.ID, store.TaskUpdate{CurrentStage: &nextStage, SessionID: &emptySID})
 			if err != nil {

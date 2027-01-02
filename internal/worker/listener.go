@@ -28,11 +28,14 @@ type Config struct {
 	Hostname          string
 	HubURL            string
 	AuthToken         string
-	CLI               string   // "codex", "claude", "agy", "generic"
-	Binary            string   // optional override path to CLI binary
-	ExtraArgs         []string // optional extra CLI flags
-	Tags              []string // capability tags advertised to Hub
-	RepoURL           string   // Git remote URL (HTTPS or SSH)
+	CLI                   string   // "codex", "claude", "agy", "generic"
+	Binary                string   // optional override path to CLI binary
+	ExtraArgs             []string // optional extra CLI flags
+	Tags                  []string // capability tags advertised to Hub
+	ProviderAccount       string   // optional provider account identity
+	MaxSlots              int      // active execution slots (default 1)
+	DisableNativeSubagent bool     // explicitly disable native subagent delegation
+	RepoURL               string   // Git remote URL (HTTPS or SSH)
 	WorkDir           string   // local directory for per-task checkouts
 	HeartbeatInterval time.Duration
 	PollInterval      time.Duration
@@ -190,12 +193,19 @@ func (l *Listener) register(ctx context.Context) error {
 	if len(tags) == 0 {
 		tags = []string{l.cfg.CLI}
 	}
+	maxSlots := l.cfg.MaxSlots
+	if maxSlots <= 0 {
+		maxSlots = 1
+	}
 	_, err := l.doJSON(ctx, http.MethodPost, "/api/v1/workers/register", protocol.RegisterWorkerRequest{
-		WorkerID:      l.cfg.WorkerID,
-		Hostname:      l.cfg.Hostname,
-		SupportedCLIs: []string{l.cfg.CLI},
-		Tags:          tags,
-		Version:       buildinfo.Version + "+" + buildinfo.Commit(),
+		WorkerID:        l.cfg.WorkerID,
+		Hostname:        l.cfg.Hostname,
+		SupportedCLIs:   []string{l.cfg.CLI},
+		Tags:            tags,
+		Version:         buildinfo.Version + "+" + buildinfo.Commit(),
+		ProviderAccount: l.cfg.ProviderAccount,
+		MaxSlots:        maxSlots,
+		Capabilities:    driver.Capabilities(l.cfg.CLI, l.cfg.DisableNativeSubagent),
 	}, nil)
 	return err
 }
@@ -380,14 +390,26 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 	if st := task.ActiveStage(); st != nil {
 		stageKind = st.Kind
 	}
+	isReadOnly := task.ReadOnly ||
+		stageKind == protocol.StageReview ||
+		stageKind == protocol.StageAudit ||
+		stageKind == protocol.StagePlan
 
-	l.log.Printf("worker %s executing task %s (stage=%s)", l.cfg.WorkerID, task.ID, stageKind)
+	l.log.Printf("worker %s executing task %s (stage=%s attempt=%d read_only=%v)", l.cfg.WorkerID, task.ID, stageKind, task.Attempt, isReadOnly)
 
-	wsPath, branch, err := l.git.Prepare(ctx, l.cfg.WorkerID, task)
+	var wsPath, branch string
+	var err error
+	if isReadOnly {
+		wsPath, err = l.git.PrepareReadOnly(ctx, l.cfg.WorkerID, task)
+		branch = "" // Never commit or push from read-only workspaces.
+	} else {
+		wsPath, branch, err = l.git.Prepare(ctx, l.cfg.WorkerID, task)
+	}
 	if err != nil {
 		l.log.Printf("worker %s git prepare failed for %s: %v", l.cfg.WorkerID, task.ID, err)
 		_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 			TaskID:   task.ID,
+			Attempt:  task.Attempt,
 			Signal:   protocol.SignalWorking,
 			Provider: l.cfg.CLI,
 			Failed:   true,
@@ -396,8 +418,11 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 		return
 	}
 
-	// Sync private .vibe/ shared context (AGENTS.md, file locks, peer messages, knowledge, transcript).
-	l.syncVibe(ctx, wsPath, task.ID, transcript)
+	// Sync private .vibe/ shared context ONLY for non-read-only implementation tasks.
+	// Reviewers and auditors must run in clean, isolated context without implementer transcripts or unrelated shared notes.
+	if !isReadOnly {
+		l.syncVibe(ctx, wsPath, task.ID, transcript)
+	}
 
 	// Collect any initial pending steers and ACK them once handed to the driver.
 	steerTexts := make([]string, 0, len(initialSteers))
@@ -412,21 +437,35 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 		l.activeMu.Unlock()
 	}
 
+	sessionID := task.SessionID
+	txHistory := transcript
+	if isReadOnly {
+		sessionID = ""
+		txHistory = nil
+	}
+
 	taskCtx := driver.TaskContext{
-		TaskID:            task.ID,
-		Title:             task.Title,
-		Prompt:            task.Prompt,
-		StageKind:         stageKind,
-		Branch:            branch,
-		BaseBranch:        task.BaseBranch,
-		LastCommitSHA:     task.LastCommitSHA,
-		PRURL:             task.PRURL,
-		SessionID:         task.SessionID,
-		Model:             model,
-		PendingSteers:     steerTexts,
-		TranscriptHistory: transcript,
+		TaskID:             task.ID,
+		Title:              task.Title,
+		Prompt:             task.Prompt,
+		StageKind:          stageKind,
+		Branch:             branch,
+		BaseBranch:         task.BaseBranch,
+		LastCommitSHA:      task.LastCommitSHA,
+		PinnedSHA:          task.PinnedSHA,
+		PRURL:              task.PRURL,
+		SessionID:          sessionID,
+		Model:              model,
+		ReadOnly:           isReadOnly,
+		ReviewMethod:       task.ReviewMethod,
+		Attempt:            task.Attempt,
+		AcceptanceCriteria: task.AcceptanceCriteria,
+		TestEvidence:       task.TestEvidence,
+		PendingSteers:      steerTexts,
+		TranscriptHistory:  txHistory,
 	}
 	if stageKind == protocol.StageReview {
+		taskCtx.Branch = task.Branch
 		taskCtx.DiffSummary = l.git.DiffSummary(ctx, wsPath, task.BaseBranch)
 	}
 
@@ -451,7 +490,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 		if isCD, until := driver.DetectCooldown(err.Error()); isCD {
 			var sha, cpErrStr string
 			var files []string
-			if branch != "" {
+			if !isReadOnly && branch != "" {
 				files = l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
 				var cpErr error
 				sha, cpErr = l.git.CommitAndPush(ctx, wsPath, branch, "hydra: checkpoint before cooldown")
@@ -462,6 +501,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 			}
 			_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 				TaskID:           task.ID,
+				Attempt:          task.Attempt,
 				Signal:           protocol.SignalCooldown,
 				Branch:           branch,
 				CommitSHA:        sha,
@@ -476,6 +516,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 		}
 		_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 			TaskID:   task.ID,
+			Attempt:  task.Attempt,
 			Signal:   protocol.SignalWorking,
 			Provider: l.cfg.CLI,
 			Failed:   true,
@@ -487,6 +528,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 
 	_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 		TaskID:   task.ID,
+		Attempt:  task.Attempt,
 		Signal:   protocol.SignalWorking,
 		Branch:   branch,
 		Provider: l.cfg.CLI,
@@ -548,16 +590,16 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 	}()
 
 	checkpointAndFiles := func(reason string) (string, []string, string) {
+		if isReadOnly || branch == "" {
+			return "", nil, ""
+		}
 		var sha, cpErrStr string
-		var files []string
-		if branch != "" {
-			files = l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
-			var cpErr error
-			sha, cpErr = l.git.CommitAndPush(ctx, wsPath, branch, "hydra: checkpoint ("+reason+")")
-			if cpErr != nil {
-				cpErrStr = cpErr.Error()
-				l.log.Printf("worker %s checkpoint push failed (%s) for %s: %v", l.cfg.WorkerID, reason, task.ID, cpErr)
-			}
+		files := l.git.ChangedFiles(ctx, wsPath, task.BaseBranch)
+		var cpErr error
+		sha, cpErr = l.git.CommitAndPush(ctx, wsPath, branch, "hydra: checkpoint ("+reason+")")
+		if cpErr != nil {
+			cpErrStr = cpErr.Error()
+			l.log.Printf("worker %s checkpoint push failed (%s) for %s: %v", l.cfg.WorkerID, reason, task.ID, cpErr)
 		}
 		return sha, files, cpErrStr
 	}
@@ -576,6 +618,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 			sha, files, cpErrStr := checkpointAndFiles("stall")
 			_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 				TaskID:           task.ID,
+				Attempt:          task.Attempt,
 				Signal:           protocol.SignalWorking,
 				Branch:           branch,
 				CommitSHA:        sha,
@@ -644,6 +687,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 					sha, files, cpErrStr := checkpointAndFiles("cooldown")
 					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 						TaskID:           task.ID,
+						Attempt:          task.Attempt,
 						Signal:           protocol.SignalCooldown,
 						Branch:           branch,
 						CommitSHA:        sha,
@@ -658,6 +702,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 					sha, files, cpErrStr := checkpointAndFiles("crash")
 					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 						TaskID:           task.ID,
+						Attempt:          task.Attempt,
 						Signal:           protocol.SignalWorking,
 						Branch:           branch,
 						CommitSHA:        sha,
@@ -678,6 +723,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 					sha, files, cpErrStr := checkpointAndFiles("crash")
 					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 						TaskID:           task.ID,
+						Attempt:          task.Attempt,
 						Signal:           protocol.SignalWorking,
 						Branch:           branch,
 						CommitSHA:        sha,
@@ -694,10 +740,14 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 				}
 				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 					TaskID:    task.ID,
+					Attempt:   task.Attempt,
 					Signal:    protocol.SignalWorking,
 					Branch:    branch,
 					Provider:  l.cfg.CLI,
 					SessionID: ev.SessionID,
+					ThreadID:  ev.ThreadID,
+					ChildID:   ev.ChildID,
+					Model:     ev.Model,
 					Message:   ev.Message,
 				})
 
@@ -705,6 +755,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 				confirmInFlight()
 				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 					TaskID:    task.ID,
+					Attempt:   task.Attempt,
 					Signal:    protocol.SignalNeedsInput,
 					Branch:    branch,
 					Provider:  l.cfg.CLI,
@@ -717,6 +768,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 				sha, files, cpErrStr := checkpointAndFiles("cooldown")
 				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 					TaskID:           task.ID,
+					Attempt:          task.Attempt,
 					Signal:           protocol.SignalCooldown,
 					Branch:           branch,
 					CommitSHA:        sha,
@@ -733,18 +785,28 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 
 			case protocol.SignalSubmitted:
 				confirmInFlight()
-				if stageKind == protocol.StageReview || branch == "" {
+				revMethod := ev.ReviewMethod
+				if revMethod == "" {
+					revMethod = task.ReviewMethod
+				}
+				if isReadOnly || branch == "" {
 					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
-						TaskID:       task.ID,
-						Signal:       protocol.SignalSubmitted,
-						Branch:       branch,
-						SessionID:    ev.SessionID,
-						CostUSD:      ev.CostUSD,
-						InputTokens:  ev.InputTokens,
-						OutputTokens: ev.OutputTokens,
-						Provider:     l.cfg.CLI,
-						Message:      ev.Message,
-						Review:       ev.Review,
+						TaskID:           task.ID,
+						Attempt:          task.Attempt,
+						Signal:           protocol.SignalSubmitted,
+						Branch:           task.Branch,
+						SessionID:        ev.SessionID,
+						ThreadID:         ev.ThreadID,
+						ChildID:          ev.ChildID,
+						Model:            ev.Model,
+						ReviewMethod:     revMethod,
+						StructuredOutput: ev.StructuredOutput,
+						CostUSD:          ev.CostUSD,
+						InputTokens:      ev.InputTokens,
+						OutputTokens:     ev.OutputTokens,
+						Provider:         l.cfg.CLI,
+						Message:          ev.Message,
+						Review:           ev.Review,
 					})
 					return
 				}
@@ -755,6 +817,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 					if vErr != nil {
 						_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 							TaskID:   task.ID,
+							Attempt:  task.Attempt,
 							Signal:   protocol.SignalWorking,
 							Branch:   branch,
 							Provider: l.cfg.CLI,
@@ -770,6 +833,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 				if pushErr != nil {
 					_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 						TaskID:          task.ID,
+						Attempt:         task.Attempt,
 						Signal:          protocol.SignalWorking,
 						Provider:        l.cfg.CLI,
 						CheckpointError: pushErr.Error(),
@@ -780,6 +844,7 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 				}
 				_ = l.sendSignal(ctx, protocol.WorkerSignalRequest{
 					TaskID:           task.ID,
+					Attempt:          task.Attempt,
 					Signal:           protocol.SignalSubmitted,
 					Branch:           branch,
 					CommitSHA:        sha,
@@ -787,6 +852,9 @@ func (l *Listener) executeTask(ctx context.Context, task *protocol.Task, initial
 					CheckpointReason: "submitted",
 					TestsRun:         testsRun,
 					SessionID:        ev.SessionID,
+					ThreadID:         ev.ThreadID,
+					ChildID:          ev.ChildID,
+					Model:            ev.Model,
 					CostUSD:          ev.CostUSD,
 					InputTokens:      ev.InputTokens,
 					OutputTokens:     ev.OutputTokens,

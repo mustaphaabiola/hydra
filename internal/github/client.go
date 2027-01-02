@@ -31,19 +31,33 @@ type PRInfo struct {
 	HeadSHA        string `json:"head_sha,omitempty"`
 }
 
+// CheckRunInfo describes one individual GitHub Actions check run.
+type CheckRunInfo struct {
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`     // queued, in_progress, completed
+	Conclusion  string    `json:"conclusion"` // success, failure, neutral, cancelled, timed_out, action_required, skipped
+	HeadSHA     string    `json:"head_sha,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	Summary     string    `json:"summary,omitempty"`
+}
+
 // CIResult summarizes GitHub Actions check runs and commit statuses (FR-14).
 type CIResult struct {
-	State          string   `json:"state"` // "success", "failure", "pending", "none"
-	Summary        string   `json:"summary"`
-	FailedChecks   []string `json:"failed_checks,omitempty"`
-	TotalChecks    int      `json:"total_checks"`
-	CompletedCount int      `json:"completed_count"`
+	State          string         `json:"state"` // "success", "failure", "pending", "none"
+	Summary        string         `json:"summary"`
+	FailedChecks   []string       `json:"failed_checks,omitempty"`
+	CheckRuns      []CheckRunInfo `json:"check_runs,omitempty"`
+	TotalChecks    int            `json:"total_checks"`
+	CompletedCount int            `json:"completed_count"`
 }
 
 // DeploymentResult summarizes the latest GitHub Deployment status for a merged commit SHA.
 type DeploymentResult struct {
 	State       string `json:"state"` // "success", "failure", "error", "pending", "in_progress", "queued", "none"
 	Environment string `json:"environment,omitempty"`
+	SHA         string `json:"sha,omitempty"`
+	WorkerName  string `json:"worker_name,omitempty"`
 	Description string `json:"description,omitempty"`
 	TargetURL   string `json:"target_url,omitempty"`
 }
@@ -66,6 +80,16 @@ type VerifiedMerger interface {
 // DeploymentMonitor extends Client with GitHub Deployments health checks.
 type DeploymentMonitor interface {
 	GetDeploymentStatus(ctx context.Context, repo, ref string) (*DeploymentResult, error)
+}
+
+// RefResolver extends Client with remote branch head SHA resolution.
+type RefResolver interface {
+	GetRefSHA(ctx context.Context, repo, branch string) (string, error)
+}
+
+// WorkflowDispatcher extends Client with fresh test-only workflow dispatch for infra failures.
+type WorkflowDispatcher interface {
+	DispatchWorkflow(ctx context.Context, repo, workflowID, ref string, inputs map[string]any) error
 }
 
 // Config configures GitHub authentication (PAT or GitHub App installation token, FR-17).
@@ -323,10 +347,12 @@ func (c *RESTClient) GetCIStatus(ctx context.Context, repo, ref string) (*CIResu
 	var resp struct {
 		TotalCount int `json:"total_count"`
 		CheckRuns  []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`     // queued, in_progress, completed
-			Conclusion string `json:"conclusion"` // success, failure, neutral, cancelled, timed_out, action_required, skipped
-			Output     struct {
+			Name        string    `json:"name"`
+			Status      string    `json:"status"`     // queued, in_progress, completed
+			Conclusion  string    `json:"conclusion"` // success, failure, neutral, cancelled, timed_out, action_required, skipped
+			HeadSHA     string    `json:"head_sha"`
+			CompletedAt time.Time `json:"completed_at"`
+			Output      struct {
 				Title   string `json:"title"`
 				Summary string `json:"summary"`
 			} `json:"output"`
@@ -343,6 +369,15 @@ func (c *RESTClient) GetCIStatus(ctx context.Context, repo, ref string) (*CIResu
 	anyPending := false
 	var failDetails []string
 	for _, cr := range resp.CheckRuns {
+		res.CheckRuns = append(res.CheckRuns, CheckRunInfo{
+			Name:        cr.Name,
+			Status:      cr.Status,
+			Conclusion:  cr.Conclusion,
+			HeadSHA:     cr.HeadSHA,
+			CompletedAt: cr.CompletedAt,
+			Title:       cr.Output.Title,
+			Summary:     cr.Output.Summary,
+		})
 		if cr.Status != "completed" {
 			anyPending = true
 			continue
@@ -446,9 +481,46 @@ func (c *RESTClient) GetDeploymentStatus(ctx context.Context, repo, ref string) 
 	return &DeploymentResult{
 		State:       strings.ToLower(statuses[0].State),
 		Environment: deps[0].Environment,
+		SHA:         ref,
 		Description: statuses[0].Description,
 		TargetURL:   statuses[0].TargetURL,
 	}, nil
+}
+
+// GetRefSHA resolves the current remote commit SHA of a branch on GitHub.
+func (c *RESTClient) GetRefSHA(ctx context.Context, repo, branch string) (string, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return "", err
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	path := fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, name, url.PathEscape(branch))
+	var out struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return "", err
+	}
+	return out.Object.SHA, nil
+}
+
+// DispatchWorkflow triggers a fresh GitHub Actions workflow_dispatch on the specified ref.
+func (c *RESTClient) DispatchWorkflow(ctx context.Context, repo, workflowID, ref string, inputs map[string]any) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", owner, name, url.PathEscape(workflowID))
+	payload := map[string]any{"ref": ref}
+	if len(inputs) > 0 {
+		payload["inputs"] = inputs
+	}
+	_, err = c.doJSON(ctx, http.MethodPost, path, payload, nil)
+	return err
 }
 
 // PostPRComment posts a structured handoff or review comment on a PR (FR-16).

@@ -81,6 +81,28 @@ func ParseReviewResult(text string) *protocol.ReviewResult {
 	}
 }
 
+// ExtractStructuredJSON extracts the last valid fenced JSON block (or raw JSON object) from agent output.
+func ExtractStructuredJSON(text string) string {
+	matches := reJSONBlk.FindAllStringSubmatch(text, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		cand := strings.TrimSpace(matches[i][1])
+		if json.Valid([]byte(cand)) {
+			return cand
+		}
+	}
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return trimmed
+	}
+	if start := strings.LastIndex(trimmed, "{"); start >= 0 {
+		cand := trimmed[start:]
+		if json.Valid([]byte(cand)) {
+			return cand
+		}
+	}
+	return ""
+}
+
 // EstimateTokenCostUSD estimates USD spend from token counts using configurable env pricing
 // (HYDRA_<PROVIDER>_INPUT_PRICE_PER_M / HYDRA_<PROVIDER>_OUTPUT_PRICE_PER_M or global HYDRA_*_PRICE_PER_M).
 func EstimateTokenCostUSD(provider string, inputTokens, outputTokens int64) float64 {

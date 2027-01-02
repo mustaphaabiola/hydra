@@ -26,7 +26,7 @@ func (s *Server) RunScheduler(ctx context.Context) {
 
 // Tick executes one deterministic control-plane sweep (also callable directly in tests).
 func (s *Server) Tick(ctx context.Context) {
-	now := time.Now().UTC()
+	now := s.now()
 
 	// 1. Expire stale leases and return tasks to QUEUED (FR-06).
 	if expired, err := s.store.ExpireLeases(ctx, now); err == nil && len(expired) > 0 {
@@ -53,6 +53,9 @@ func (s *Server) Tick(ctx context.Context) {
 
 	// 6. Monitor GitHub Deployment health for recently MERGED tasks.
 	s.monitorDeployments(ctx)
+
+	// 7. Reconcile adaptive reviewer assignments and advance durable objectives.
+	s.reconcileObjectives(ctx)
 }
 
 func (s *Server) retryPendingSteers(ctx context.Context) {
@@ -112,11 +115,23 @@ func (s *Server) PollCIOnce(ctx context.Context) {
 			s.log.Printf("poll CI for task %s: %v", t.ID, err)
 			continue
 		}
-		statusStr := ci.State
+		effectiveState := ci.State
+		effectiveSummary := ci.Summary
+		hasMandatory := false
+		if t.ObjectiveID != "" {
+			if obj, oerr := s.store.GetObjective(ctx, t.ObjectiveID); oerr == nil && len(obj.MandatoryChecks) > 0 {
+				hasMandatory = true
+				effectiveState, effectiveSummary = evaluateMandatoryChecks(ci, t.LastCommitSHA, obj.MandatoryChecks)
+			}
+		}
+		statusStr := effectiveState
 		_, _ = s.store.UpdateTaskFields(ctx, t.ID, store.TaskUpdate{CIStatus: &statusStr})
 
-		switch ci.State {
+		switch effectiveState {
 		case "success", "none":
+			if effectiveState == "none" && hasMandatory {
+				continue
+			}
 			// Check for stale base / merge conflicts before advancing (FR-15).
 			if t.PRNumber > 0 {
 				if pr, err := s.gh.GetPR(ctx, t.Repo, t.PRNumber); err == nil && pr != nil &&
@@ -135,10 +150,10 @@ func (s *Server) PollCIOnce(ctx context.Context) {
 		case "failure":
 			attempts := t.CIFixAttempts + 1
 			_, _ = s.store.UpdateTaskFields(ctx, t.ID, store.TaskUpdate{CIFixAttempts: &attempts})
-			msg := fmt.Sprintf("CI failed on commit %s (attempt %d/%d): %s\nPlease fix the failing checks and push a new commit.", t.LastCommitSHA, attempts, t.MaxCIFixAttempts, ci.Summary)
+			msg := fmt.Sprintf("CI failed on commit %s (attempt %d/%d): %s\nPlease fix the failing checks and push a new commit.", t.LastCommitSHA, attempts, t.MaxCIFixAttempts, effectiveSummary)
 			_ = s.store.AppendTranscript(ctx, t.ID, "ci-gate", "steer", msg)
 			if t.MaxCIFixAttempts > 0 && attempts >= t.MaxCIFixAttempts {
-				esc := fmt.Sprintf("CI fix attempt limit reached (%d/%d): %s", attempts, t.MaxCIFixAttempts, ci.Summary)
+				esc := fmt.Sprintf("CI fix attempt limit reached (%d/%d): %s", attempts, t.MaxCIFixAttempts, effectiveSummary)
 				_, _ = s.store.TransitionTask(ctx, t.ID, protocol.TaskStateNeedsInput, "ci-gate", esc)
 				s.fireWorkflowEvent(ctx, "NEEDS_INPUT", map[string]string{"task_id": t.ID, "question": esc})
 				s.notifySSE("needs_input")

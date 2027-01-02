@@ -88,10 +88,11 @@ docker run -d --name hydra-hub -p 7337:7337 -v hydra-data:/data \
   hydra
 ```
 
-**CLI subcommands:** `hydra` is a single static Go binary with 7 subcommands: `hub`, `worker`, `join`, `mcp`, `logs`, `end` (alias `stop`), and `version`. Optional `.env` overrides load in precedence order: `CLI flags > shell env > ./.env > ~/.hydra.env > ~/.config/hydra/.env` (see [.env.example](.env.example)).
+**CLI subcommands:** `hydra` is a single static Go binary with 8 subcommands: `hub`, `worker`, `join`, `mcp`, `objective`, `logs`, `end` (alias `stop`), and `version`. Optional `.env` overrides load in precedence order: `CLI flags > shell env > ./.env > ~/.hydra.env > ~/.config/hydra/.env` (see [.env.example](.env.example)).
 
 ## Docs
 
+- [Durable Objectives Guide](docs/objectives.md): submit long-running Hub-owned goals (`hydra objective start`), adaptive solo/multi-worker review, stabilisation profile, MCP detached workflows, and reboot supervision.
 - [2-Machine Walkthrough & Manual Flags](docs/walkthrough.md): build from source, run two machines with separate accounts, and pass explicit worker flags.
 - [Operations & Day-2 Guide](docs/operations.md): cross-model pipelines, task DAGs, HTTP API steering, GitHub App webhooks, systemd/launchd, generic CLI workers, and networking.
 - [Edge Cases & Gotchas](docs/gotchas.md): port rotation, Tailscale IP detection, non-interactive git auth, local-only mode, OAuth `COOLDOWN` failover, and Nix `vendorHash`.

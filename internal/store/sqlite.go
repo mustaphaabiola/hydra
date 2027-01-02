@@ -24,7 +24,20 @@ var (
 )
 
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	clock func() time.Time
+}
+
+// SetClock overrides the clock used by the store (for deterministic tests).
+func (s *Store) SetClock(fn func() time.Time) {
+	s.clock = fn
+}
+
+func (s *Store) now() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Open opens (or creates) a SQLite database at path (use ":memory:" for tests).
@@ -252,6 +265,9 @@ CREATE INDEX IF NOT EXISTS idx_worker_events_worker ON worker_events(worker_id, 
 	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN supersedes TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE shared_knowledge ADD COLUMN repo TEXT NOT NULL DEFAULT ''`)
+	if err := s.migrateObjectives(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -334,7 +350,7 @@ func (s *Store) RegisterWorker(ctx context.Context, req protocol.RegisterWorkerR
 	if req.WorkerID == "" {
 		return nil, errors.New("worker_id is required")
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	clis := req.SupportedCLIs
 	if clis == nil {
 		clis = []string{}
@@ -343,28 +359,39 @@ func (s *Store) RegisterWorker(ctx context.Context, req protocol.RegisterWorkerR
 	if tags == nil {
 		tags = []string{}
 	}
+	caps := req.Capabilities
+	if caps == nil {
+		caps = []string{}
+	}
+	maxSlots := req.MaxSlots
+	if maxSlots <= 0 {
+		maxSlots = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO workers (worker_id, hostname, supported_clis, tags, version, status, current_task_id, cooldown_until, last_heartbeat, registered_at)
-VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
+INSERT INTO workers (worker_id, hostname, supported_clis, tags, version, provider_account, max_slots, capabilities, status, current_task_id, cooldown_until, last_heartbeat, registered_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
 ON CONFLICT(worker_id) DO UPDATE SET
 	hostname = excluded.hostname,
 	supported_clis = excluded.supported_clis,
 	tags = excluded.tags,
 	version = CASE WHEN excluded.version != '' THEN excluded.version ELSE workers.version END,
+	provider_account = CASE WHEN excluded.provider_account != '' THEN excluded.provider_account ELSE workers.provider_account END,
+	max_slots = excluded.max_slots,
+	capabilities = excluded.capabilities,
 	status = CASE
 		WHEN workers.status = 'PAUSED' THEN 'PAUSED'
 		WHEN workers.status = 'COOLDOWN' AND workers.cooldown_until > excluded.last_heartbeat THEN 'COOLDOWN'
 		ELSE 'ONLINE'
 	END,
 	last_heartbeat = excluded.last_heartbeat
-`, req.WorkerID, req.Hostname, mustJSON(clis), mustJSON(tags), req.Version, string(protocol.WorkerStatusOnline), formatTime(now), formatTime(now))
+`, req.WorkerID, req.Hostname, mustJSON(clis), mustJSON(tags), req.Version, req.ProviderAccount, maxSlots, mustJSON(caps), string(protocol.WorkerStatusOnline), formatTime(now), formatTime(now))
 	if err != nil {
 		return nil, err
 	}
 	return s.GetWorker(ctx, req.WorkerID)
 }
 
-const workerSelectCols = `worker_id, hostname, supported_clis, tags, model, profile, version, subscription_tier, max_spend_usd, spent_usd, max_tokens, input_tokens, output_tokens, cooldown_count, tasks_completed, tasks_failed, status, current_task_id, cooldown_until, last_heartbeat, registered_at`
+const workerSelectCols = `worker_id, hostname, supported_clis, tags, model, profile, version, subscription_tier, provider_account, max_slots, capabilities, max_spend_usd, spent_usd, max_tokens, input_tokens, output_tokens, cooldown_count, tasks_completed, tasks_failed, status, current_task_id, cooldown_until, last_heartbeat, registered_at`
 
 func (s *Store) GetWorker(ctx context.Context, workerID string) (*protocol.Worker, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+workerSelectCols+` FROM workers WHERE worker_id = ?`, workerID)
@@ -398,12 +425,13 @@ func scanWorker(row scannable) (*protocol.Worker, error) {
 		w             protocol.Worker
 		clisJSON      string
 		tagsJSON      string
+		capsJSON      string
 		status        string
 		cooldownUntil sql.NullString
 		lastHB        string
 		regAt         string
 	)
-	if err := row.Scan(&w.ID, &w.Hostname, &clisJSON, &tagsJSON, &w.Model, &w.Profile, &w.Version, &w.SubscriptionTier, &w.MaxSpendUSD, &w.SpentUSD, &w.MaxTokens, &w.InputTokens, &w.OutputTokens, &w.CooldownCount, &w.TasksCompleted, &w.TasksFailed, &status, &w.CurrentTaskID, &cooldownUntil, &lastHB, &regAt); err != nil {
+	if err := row.Scan(&w.ID, &w.Hostname, &clisJSON, &tagsJSON, &w.Model, &w.Profile, &w.Version, &w.SubscriptionTier, &w.ProviderAccount, &w.MaxSlots, &capsJSON, &w.MaxSpendUSD, &w.SpentUSD, &w.MaxTokens, &w.InputTokens, &w.OutputTokens, &w.CooldownCount, &w.TasksCompleted, &w.TasksFailed, &status, &w.CurrentTaskID, &cooldownUntil, &lastHB, &regAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -411,6 +439,10 @@ func scanWorker(row scannable) (*protocol.Worker, error) {
 	}
 	_ = json.Unmarshal([]byte(clisJSON), &w.SupportedCLIs)
 	_ = json.Unmarshal([]byte(tagsJSON), &w.Tags)
+	_ = json.Unmarshal([]byte(capsJSON), &w.Capabilities)
+	if w.MaxSlots <= 0 {
+		w.MaxSlots = 1
+	}
 	w.Status = protocol.WorkerStatus(status)
 	w.CooldownUntil = parseTimePtr(cooldownUntil)
 	w.LastHeartbeat = parseTime(lastHB)
@@ -641,13 +673,22 @@ func (s *Store) CreateTask(ctx context.Context, req protocol.DispatchTaskRequest
 	if maxCIFixAttempts <= 0 {
 		maxCIFixAttempts = 3
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	id := s.newTaskID(ctx, nil)
+	readOnly := 0
+	if req.ReadOnly {
+		readOnly = 1
+	}
+	accCriteria := req.AcceptanceCriteria
+	if accCriteria == nil {
+		accCriteria = []string{}
+	}
 
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO tasks (task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, base_branch, repo, repo_url, pipeline, depends_on, integration_of, target_files, verify_command, source_issue, max_review_rounds, max_ci_fix_attempts, current_stage, state, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+INSERT INTO tasks (task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, base_branch, repo, repo_url, pipeline, depends_on, integration_of, target_files, verify_command, source_issue, max_review_rounds, max_ci_fix_attempts, objective_id, objective_revision, review_policy, pinned_sha, read_only, acceptance_criteria, current_stage, state, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
 		id, req.Title, req.Prompt, mustJSON(tags), mustJSON(fallbackTags), req.Model, req.Priority, maxRetries, req.MaxSpendUSD, baseBranch, req.Repo, req.RepoURL, mustJSON(pipeline), mustJSON(deps), mustJSON(integrationOf), mustJSON(targetFiles), strings.TrimSpace(req.VerifyCommand), req.SourceIssue, maxReviewRounds, maxCIFixAttempts,
+		req.ObjectiveID, req.ObjectiveRevision, req.ReviewPolicy, req.PinnedSHA, readOnly, mustJSON(accCriteria),
 		string(protocol.TaskStateQueued), formatTime(now), formatTime(now))
 	if err != nil {
 		return nil, err
@@ -798,7 +839,9 @@ VALUES (?, 'TASK_DISPATCHED', 'commander', ?, ?)`, id, mustJSON(sp), formatTime(
 
 const taskSelectCols = `task_id, title, prompt, required_tags, fallback_tags, fallback_index, model, priority, max_retries, retry_count, max_spend_usd, spent_usd, input_tokens, output_tokens, base_branch, repo, repo_url, pipeline, depends_on, integration_of, source_issue, current_stage, state,
        assigned_worker_id, implemented_by_worker_id, reviewed_by_worker_id, reviewed_commit_sha, review_status, review_rounds, max_review_rounds, ci_fix_attempts, max_ci_fix_attempts, lease_expires_at, branch, last_commit_sha, last_checkpoint_sha, merge_commit_sha, target_files, changed_files, verify_command, pr_number, pr_url,
-       ci_status, deployment_status, summary, last_error, session_id, needs_rebase, created_at, updated_at`
+       ci_status, deployment_status, summary, last_error, session_id, needs_rebase,
+       objective_id, objective_revision, attempt, review_policy, review_method, review_provider, review_model, review_thread_id, review_child_id, review_cross_provider, pinned_sha, read_only, allowed_reviewer_id, structured_output, test_evidence, acceptance_criteria,
+       created_at, updated_at`
 
 func (s *Store) GetTask(ctx context.Context, taskID string) (*protocol.Task, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+taskSelectCols+` FROM tasks WHERE task_id = ?`, taskID)
@@ -833,9 +876,12 @@ func scanTask(row scannable) (*protocol.Task, error) {
 		integrationOfJSON string
 		targetFilesJSON   string
 		changedFilesJSON  string
+		accCriteriaJSON   string
 		state             string
 		leaseExp          sql.NullString
 		needsRebase       int
+		revCrossProv      int
+		readOnly          int
 		createdAt         string
 		updatedAt         string
 	)
@@ -846,7 +892,9 @@ func scanTask(row scannable) (*protocol.Task, error) {
 		&t.CurrentStage, &state, &t.AssignedWorkerID, &t.ImplementedByWorkerID, &t.ReviewedByWorkerID,
 		&t.ReviewedCommitSHA, &t.ReviewStatus, &t.ReviewRounds, &t.MaxReviewRounds, &t.CIFixAttempts, &t.MaxCIFixAttempts,
 		&leaseExp, &t.Branch, &t.LastCommitSHA, &t.LastCheckpointSHA, &t.MergeCommitSHA, &targetFilesJSON, &changedFilesJSON, &t.VerifyCommand,
-		&t.PRNumber, &t.PRURL, &t.CIStatus, &t.DeploymentStatus, &t.Summary, &t.LastError, &t.SessionID, &needsRebase, &createdAt, &updatedAt,
+		&t.PRNumber, &t.PRURL, &t.CIStatus, &t.DeploymentStatus, &t.Summary, &t.LastError, &t.SessionID, &needsRebase,
+		&t.ObjectiveID, &t.ObjectiveRevision, &t.Attempt, &t.ReviewPolicy, &t.ReviewMethod, &t.ReviewProvider, &t.ReviewModel, &t.ReviewThreadID, &t.ReviewChildID, &revCrossProv, &t.PinnedSHA, &readOnly, &t.AllowedReviewerID, &t.StructuredOutput, &t.TestEvidence, &accCriteriaJSON,
+		&createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -860,9 +908,12 @@ func scanTask(row scannable) (*protocol.Task, error) {
 	_ = json.Unmarshal([]byte(integrationOfJSON), &t.IntegrationOf)
 	_ = json.Unmarshal([]byte(targetFilesJSON), &t.TargetFiles)
 	_ = json.Unmarshal([]byte(changedFilesJSON), &t.ChangedFiles)
+	_ = json.Unmarshal([]byte(accCriteriaJSON), &t.AcceptanceCriteria)
 	t.State = protocol.TaskState(state)
 	t.LeaseExpiresAt = parseTimePtr(leaseExp)
 	t.NeedsRebase = needsRebase != 0
+	t.ReviewCrossProvider = revCrossProv != 0
+	t.ReadOnly = readOnly != 0
 	t.CreatedAt = parseTime(createdAt)
 	t.UpdatedAt = parseTime(updatedAt)
 	return &t, nil
@@ -905,7 +956,7 @@ func (s *Store) ClaimNextTask(ctx context.Context, workerID string, leaseDuratio
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if w.Status == protocol.WorkerStatusPaused {
 		return nil, nil
 	}
@@ -945,9 +996,44 @@ ORDER BY priority DESC, created_at ASC`)
 			_ = rows.Close()
 			return nil, err
 		}
-		// Strict review guarantee: prevent self-review by the worker that implemented the task.
-		if t.State == protocol.TaskStateReview && t.ImplementedByWorkerID != "" && t.ImplementedByWorkerID == workerID {
-			continue
+		// Strict review guarantee: prevent self-review by the worker that implemented the task,
+		// EXCEPT via the narrow, hub-authorised solo fallback path (native_subagent or fresh_thread).
+		if t.State == protocol.TaskStateReview {
+			if t.ReviewPolicy == string(protocol.ReviewPolicyHumanApproval) {
+				continue
+			}
+			if t.ReviewMethod == string(protocol.ReviewMethodWaitingForReviewer) {
+				continue
+			}
+			if t.AllowedReviewerID != "" && t.AllowedReviewerID != workerID {
+				continue
+			}
+			if t.ImplementedByWorkerID != "" && t.ImplementedByWorkerID == workerID {
+				soloAllowed := t.AllowedReviewerID == workerID &&
+					(t.ReviewMethod == string(protocol.ReviewMethodNativeSubagent) || t.ReviewMethod == string(protocol.ReviewMethodFreshThread))
+				if !soloAllowed {
+					continue
+				}
+			}
+			if t.ReviewPolicy == string(protocol.ReviewPolicyDistinctProvider) && t.ImplementedByWorkerID != "" {
+				var implCLIsJSON string
+				if err := tx.QueryRowContext(ctx, `SELECT supported_clis FROM workers WHERE worker_id = ?`, t.ImplementedByWorkerID).Scan(&implCLIsJSON); err == nil {
+					var implCLIs []string
+					_ = json.Unmarshal([]byte(implCLIsJSON), &implCLIs)
+					if len(implCLIs) > 0 && len(w.SupportedCLIs) > 0 && strings.EqualFold(implCLIs[0], w.SupportedCLIs[0]) {
+						continue
+					}
+				}
+			}
+		}
+		if t.ObjectiveID != "" {
+			var objState string
+			if err := tx.QueryRowContext(ctx, `SELECT state FROM objectives WHERE objective_id = ?`, t.ObjectiveID).Scan(&objState); err == nil {
+				st := protocol.ObjectiveState(objState)
+				if st == protocol.ObjectiveStatePaused || st == protocol.ObjectiveStateCancelled || st == protocol.ObjectiveStateBlocked || st == protocol.ObjectiveStateCompleted {
+					continue
+				}
+			}
 		}
 		if hasAllTags(workerCaps, t.ActiveRequiredTags()) {
 			candidates = append(candidates, t)
@@ -989,7 +1075,8 @@ ORDER BY priority DESC, created_at ASC`)
 	}
 
 	// Atomically reserve declared target_files for this task before execution starts (Orbit-style).
-	if len(candidate.TargetFiles) > 0 {
+	// Read-only tasks (audit/review/plan) never modify files and must not hold write reservations.
+	if !candidate.ReadOnly && len(candidate.TargetFiles) > 0 {
 		resExp := now.Add(30 * time.Minute)
 		for _, raw := range candidate.TargetFiles {
 			p := normalizeResPath(raw)
@@ -1005,11 +1092,12 @@ ON CONFLICT(path) DO UPDATE SET worker_id = excluded.worker_id, task_id = exclud
 	}
 
 	exp := now.Add(leaseDuration)
+	nextAttempt := candidate.Attempt + 1
 	_, err = tx.ExecContext(ctx, `
 UPDATE tasks
-SET state = ?, assigned_worker_id = ?, lease_expires_at = ?, updated_at = ?
+SET state = ?, assigned_worker_id = ?, lease_expires_at = ?, attempt = ?, updated_at = ?
 WHERE task_id = ? AND assigned_worker_id = ''`,
-		string(protocol.TaskStateLeased), workerID, formatTime(exp), formatTime(now), candidate.ID)
+		string(protocol.TaskStateLeased), workerID, formatTime(exp), nextAttempt, formatTime(now), candidate.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1112,7 @@ WHERE worker_id = ?`, string(protocol.WorkerStatusBusy), candidate.ID, formatTim
 	_, _ = tx.ExecContext(ctx, `
 INSERT INTO task_events (task_id, event_type, actor, payload, created_at)
 VALUES (?, 'TASK_LEASED', ?, ?, ?)`,
-		candidate.ID, workerID, mustJSON(map[string]any{"stage": candidate.CurrentStage, "lease_expires_at": exp}), formatTime(now))
+		candidate.ID, workerID, mustJSON(map[string]any{"stage": candidate.CurrentStage, "attempt": nextAttempt, "lease_expires_at": exp}), formatTime(now))
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1033,6 +1121,7 @@ VALUES (?, 'TASK_LEASED', ?, ?, ?)`,
 	candidate.State = protocol.TaskStateLeased
 	candidate.AssignedWorkerID = workerID
 	candidate.LeaseExpiresAt = &exp
+	candidate.Attempt = nextAttempt
 	candidate.UpdatedAt = now
 	return candidate, nil
 }
@@ -1117,6 +1206,18 @@ type TaskUpdate struct {
 	ReviewStatus          *string
 	ReviewRounds          *int
 	CIFixAttempts         *int
+	ReviewPolicy          *string
+	ReviewMethod          *string
+	ReviewProvider        *string
+	ReviewModel           *string
+	ReviewThreadID        *string
+	ReviewChildID         *string
+	ReviewCrossProvider   *bool
+	PinnedSHA             *string
+	ReadOnly              *bool
+	AllowedReviewerID     *string
+	StructuredOutput      *string
+	TestEvidence          *string
 }
 
 func (s *Store) UpdateTaskFields(ctx context.Context, taskID string, upd TaskUpdate) (*protocol.Task, error) {
@@ -1198,6 +1299,62 @@ func (s *Store) UpdateTaskFields(ctx context.Context, taskID string, upd TaskUpd
 	if upd.CIFixAttempts != nil {
 		sets = append(sets, "ci_fix_attempts = ?")
 		args = append(args, *upd.CIFixAttempts)
+	}
+	if upd.ReviewPolicy != nil {
+		sets = append(sets, "review_policy = ?")
+		args = append(args, *upd.ReviewPolicy)
+	}
+	if upd.ReviewMethod != nil {
+		sets = append(sets, "review_method = ?")
+		args = append(args, *upd.ReviewMethod)
+	}
+	if upd.ReviewProvider != nil {
+		sets = append(sets, "review_provider = ?")
+		args = append(args, *upd.ReviewProvider)
+	}
+	if upd.ReviewModel != nil {
+		sets = append(sets, "review_model = ?")
+		args = append(args, *upd.ReviewModel)
+	}
+	if upd.ReviewThreadID != nil {
+		sets = append(sets, "review_thread_id = ?")
+		args = append(args, *upd.ReviewThreadID)
+	}
+	if upd.ReviewChildID != nil {
+		sets = append(sets, "review_child_id = ?")
+		args = append(args, *upd.ReviewChildID)
+	}
+	if upd.ReviewCrossProvider != nil {
+		v := 0
+		if *upd.ReviewCrossProvider {
+			v = 1
+		}
+		sets = append(sets, "review_cross_provider = ?")
+		args = append(args, v)
+	}
+	if upd.PinnedSHA != nil {
+		sets = append(sets, "pinned_sha = ?")
+		args = append(args, *upd.PinnedSHA)
+	}
+	if upd.ReadOnly != nil {
+		v := 0
+		if *upd.ReadOnly {
+			v = 1
+		}
+		sets = append(sets, "read_only = ?")
+		args = append(args, v)
+	}
+	if upd.AllowedReviewerID != nil {
+		sets = append(sets, "allowed_reviewer_id = ?")
+		args = append(args, *upd.AllowedReviewerID)
+	}
+	if upd.StructuredOutput != nil {
+		sets = append(sets, "structured_output = ?")
+		args = append(args, *upd.StructuredOutput)
+	}
+	if upd.TestEvidence != nil {
+		sets = append(sets, "test_evidence = ?")
+		args = append(args, *upd.TestEvidence)
 	}
 
 	args = append(args, taskID)

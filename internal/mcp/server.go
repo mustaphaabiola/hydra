@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -427,6 +428,73 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"author": author,
 			"note":   note,
 		})
+
+	case "create_objective":
+		// If brief_path is given and brief_content is omitted, read the local file at submission
+		// so the Hub persists its content & SHA-256 digest in SQLite for remote workers.
+		if bp, _ := args["brief_path"].(string); bp != "" {
+			if bc, _ := args["brief_content"].(string); bc == "" {
+				b, rerr := os.ReadFile(bp)
+				if rerr != nil {
+					return fmt.Sprintf("read brief_path %q: %v", bp, rerr), true
+				}
+				args["brief_content"] = string(b)
+				if bs, _ := args["brief_source"].(string); bs == "" {
+					args["brief_source"] = bp
+				}
+			}
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/objectives", args)
+
+	case "list_objectives":
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/objectives", nil)
+
+	case "get_objective_status":
+		id, _ := args["objective_id"].(string)
+		if id == "" {
+			return "objective_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/objectives/"+id, nil)
+
+	case "get_objective_events":
+		id, _ := args["objective_id"].(string)
+		if id == "" {
+			return "objective_id is required", true
+		}
+		q := ""
+		if after, _ := args["after_id"].(float64); after > 0 {
+			q = fmt.Sprintf("?after_id=%d", int64(after))
+		}
+		out, err = s.callHub(ctx, http.MethodGet, "/api/v1/objectives/"+id+"/events"+q, nil)
+
+	case "pause_objective":
+		id, _ := args["objective_id"].(string)
+		if id == "" {
+			return "objective_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/objectives/"+id+"/pause", args)
+
+	case "resume_objective":
+		id, _ := args["objective_id"].(string)
+		if id == "" {
+			return "objective_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/objectives/"+id+"/resume", nil)
+
+	case "steer_objective":
+		id, _ := args["objective_id"].(string)
+		msg, _ := args["message"].(string)
+		if id == "" || msg == "" {
+			return "objective_id and message are required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/objectives/"+id+"/steer", args)
+
+	case "cancel_objective":
+		id, _ := args["objective_id"].(string)
+		if id == "" {
+			return "objective_id is required", true
+		}
+		out, err = s.callHub(ctx, http.MethodPost, "/api/v1/objectives/"+id+"/cancel", args)
 
 	default:
 		return "unknown tool: " + name, true
@@ -931,6 +999,107 @@ func toolDefinitions() []map[string]any {
 			"name":        "get_intervention_inbox",
 			"description": "Fetch the prioritized Intervention Inbox of tasks needing human attention (NEEDS_INPUT, FAILED, awaiting merge, merge conflicts, file collisions).",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "create_objective",
+			"description": "Submit a durable Hub-owned objective (or dry_run=true preview). Commits to SQLite and returns an objective_id immediately so the calling session can close while Hydra keeps working.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"goal":                map[string]any{"type": "string", "description": "Plain-language objective goal."},
+					"profile":             map[string]any{"type": "string", "enum": []string{"general", "stabilise"}, "description": "Execution profile (default: general)."},
+					"repo":                map[string]any{"type": "string", "description": "GitHub repo 'owner/repo'."},
+					"repo_url":            map[string]any{"type": "string", "description": "Optional git clone URL."},
+					"base_branch":         map[string]any{"type": "string", "description": "Base branch (default: main)."},
+					"scope":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"completion_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"required_tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"brief_content":       map[string]any{"type": "string", "description": "Inline audit/methodology brief persisted in SQLite."},
+					"brief_path":          map[string]any{"type": "string", "description": "Local path to brief file read at submission and persisted in SQLite."},
+					"review_policy":       map[string]any{"type": "string", "enum": []string{"adaptive", "distinct_worker", "distinct_provider", "human_approval"}},
+					"review_wait_seconds": map[string]any{"type": "integer"},
+					"auto_merge":          map[string]any{"type": "boolean", "description": "Explicitly authorise one-at-a-time PR merges (default: false / pr_only)."},
+					"merge_policy":        map[string]any{"type": "string", "enum": []string{"pr_only", "auto_merge"}},
+					"mandatory_checks":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"deployment_policy":   map[string]any{"type": "object"},
+					"budget":              map[string]any{"type": "object"},
+					"request_key":         map[string]any{"type": "string", "description": "Idempotency key to prevent duplicate objectives on retry."},
+					"dry_run":             map[string]any{"type": "boolean", "description": "Read-only preview of topology, checks, review fallback, and release policy."},
+				},
+				"required": []string{"goal"},
+			},
+		},
+		{
+			"name":        "list_objectives",
+			"description": "List all durable Hub-owned objectives.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "get_objective_status",
+			"description": "Inspect a durable objective's current state, phase, revision, wait reason, findings, audits, child tasks, and resolved topology.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"objective_id": map[string]any{"type": "string"}},
+				"required":   []string{"objective_id"},
+			},
+		},
+		{
+			"name":        "get_objective_events",
+			"description": "Fetch durable event history for an objective.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"objective_id": map[string]any{"type": "string"},
+					"after_id":     map[string]any{"type": "integer"},
+				},
+				"required": []string{"objective_id"},
+			},
+		},
+		{
+			"name":        "pause_objective",
+			"description": "Pause a durable objective so no new phases or merges are dispatched until resumed.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"objective_id": map[string]any{"type": "string"},
+					"reason":       map[string]any{"type": "string"},
+				},
+				"required": []string{"objective_id"},
+			},
+		},
+		{
+			"name":        "resume_objective",
+			"description": "Resume a paused durable objective.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"objective_id": map[string]any{"type": "string"}},
+				"required":   []string{"objective_id"},
+			},
+		},
+		{
+			"name":        "steer_objective",
+			"description": "Add durable steering guidance to an objective and increment its revision.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"objective_id": map[string]any{"type": "string"},
+					"message":      map[string]any{"type": "string"},
+					"sender":       map[string]any{"type": "string"},
+				},
+				"required": []string{"objective_id", "message"},
+			},
+		},
+		{
+			"name":        "cancel_objective",
+			"description": "Cancel a durable objective and interrupt all of its active child tasks.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"objective_id": map[string]any{"type": "string"},
+					"reason":       map[string]any{"type": "string"},
+				},
+				"required": []string{"objective_id"},
+			},
 		},
 	}
 }

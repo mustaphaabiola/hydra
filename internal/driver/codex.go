@@ -27,6 +27,11 @@ type CodexDriver struct {
 	stdin           io.WriteCloser
 	threadID        string
 	turnID          string
+	childID         string
+	model           string
+	readOnly        bool
+	reviewMethod    string
+	nativeSubOK     bool
 	stageKind       protocol.StageKind
 	workspace       string
 	outputBuf       strings.Builder
@@ -105,48 +110,114 @@ func (d *CodexDriver) spawn(ctx context.Context, workspacePath string) error {
 	go d.readStdout(stdout)
 
 	// Handshake: initialize -> initialized notification.
-	_, err = d.call(ctx, "initialize", map[string]any{
+	initRes, err := d.call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": "hydra-worker", "version": "1.0.0"},
 	})
 	if err != nil {
 		return fmt.Errorf("codex initialize: %w", err)
 	}
+	d.mu.Lock()
+	d.nativeSubOK = true
+	var initInfo struct {
+		Model        string `json:"model"`
+		Capabilities *struct {
+			NativeSubagent *bool `json:"nativeSubagent"`
+		} `json:"capabilities"`
+	}
+	if json.Unmarshal(initRes, &initInfo) == nil {
+		if initInfo.Model != "" {
+			d.model = initInfo.Model
+		}
+		if initInfo.Capabilities != nil && initInfo.Capabilities.NativeSubagent != nil {
+			d.nativeSubOK = *initInfo.Capabilities.NativeSubagent
+		}
+	}
+	d.mu.Unlock()
 	_ = d.notify("initialized", map[string]any{})
 	return nil
 }
 
 func (d *CodexDriver) Start(ctx context.Context, taskCtx TaskContext, workspacePath string) error {
+	isReadOnly := taskCtx.ReadOnly ||
+		taskCtx.StageKind == protocol.StageReview ||
+		taskCtx.StageKind == protocol.StageAudit ||
+		taskCtx.StageKind == protocol.StagePlan
+
+	d.mu.Lock()
 	d.stageKind = taskCtx.StageKind
+	d.readOnly = isReadOnly
+	d.reviewMethod = taskCtx.ReviewMethod
+	if taskCtx.Model != "" {
+		d.model = taskCtx.Model
+	}
+	d.mu.Unlock()
+
 	if err := d.spawn(ctx, workspacePath); err != nil {
 		return err
 	}
 
 	var threadID string
-	if taskCtx.SessionID != "" {
+	var childID string
+	effectiveMethod := taskCtx.ReviewMethod
+
+	// Strictly isolate review/audit/plan: NEVER resume an implementer session/thread.
+	if !isReadOnly && taskCtx.SessionID != "" {
 		if res, err := d.call(ctx, "thread/resume", map[string]any{
 			"threadId":       taskCtx.SessionID,
 			"cwd":            workspacePath,
 			"approvalPolicy": "never",
 		}); err == nil {
 			threadID = extractID(res, "threadId", "thread")
+			d.captureModel(res)
 		}
 	}
+
 	if threadID == "" {
-		res, err := d.call(ctx, "thread/start", map[string]any{
+		startParams := map[string]any{
 			"cwd":            workspacePath,
 			"approvalPolicy": "never",
-		})
+		}
+		if taskCtx.Model != "" {
+			startParams["model"] = taskCtx.Model
+		}
+		if isReadOnly {
+			startParams["sandbox"] = "read-only"
+			startParams["ephemeral"] = true
+		}
+		d.mu.Lock()
+		nativeOK := d.nativeSubOK
+		d.mu.Unlock()
+		if isReadOnly && effectiveMethod == string(protocol.ReviewMethodNativeSubagent) {
+			if nativeOK {
+				startParams["role"] = "subagent"
+			} else {
+				effectiveMethod = string(protocol.ReviewMethodFreshThread)
+			}
+		}
+		res, err := d.call(ctx, "thread/start", startParams)
 		if err != nil {
 			return fmt.Errorf("codex thread/start: %w", err)
 		}
+		d.captureModel(res)
 		threadID = extractID(res, "threadId", "thread")
 		if threadID == "" {
 			threadID = taskCtx.TaskID
+		}
+		if isReadOnly && effectiveMethod == string(protocol.ReviewMethodNativeSubagent) {
+			// Verify separate execution: child thread ID must be distinct from any prior session ID.
+			if taskCtx.SessionID != "" && threadID == taskCtx.SessionID {
+				effectiveMethod = string(protocol.ReviewMethodFreshThread)
+			} else {
+				childID = threadID
+			}
 		}
 	}
 
 	d.mu.Lock()
 	d.threadID = threadID
+	d.childID = childID
+	d.reviewMethod = effectiveMethod
+	model := d.model
 	d.mu.Unlock()
 
 	prompt := BuildPrompt(taskCtx)
@@ -166,8 +237,36 @@ func (d *CodexDriver) Start(ctx context.Context, taskCtx TaskContext, workspaceP
 		d.mu.Unlock()
 	}
 
-	d.emit(Event{Signal: protocol.SignalWorking, SessionID: threadID, Message: "codex turn started"})
+	d.emit(Event{
+		Signal:       protocol.SignalWorking,
+		SessionID:    threadID,
+		ThreadID:     threadID,
+		ChildID:      childID,
+		Model:        model,
+		ReviewMethod: effectiveMethod,
+		Message:      "codex turn started",
+	})
 	return nil
+}
+
+func (d *CodexDriver) captureModel(raw json.RawMessage) {
+	var m struct {
+		Model  string `json:"model"`
+		Thread *struct {
+			Model string `json:"model"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(raw, &m) == nil {
+		found := m.Model
+		if found == "" && m.Thread != nil {
+			found = m.Thread.Model
+		}
+		if found != "" {
+			d.mu.Lock()
+			d.model = found
+			d.mu.Unlock()
+		}
+	}
 }
 
 func (d *CodexDriver) Steer(ctx context.Context, message string) error {
@@ -282,15 +381,23 @@ func (d *CodexDriver) call(ctx context.Context, method string, params any) (json
 	}
 
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-d.done:
-		return nil, errors.New("codex app-server exited before response")
 	case resp := <-ch:
 		if resp.Error != nil {
 			return nil, fmt.Errorf("rpc error %d: %s", resp.Error.Code, resp.Error.Message)
 		}
 		return resp.Result, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-d.done:
+		select {
+		case resp := <-ch:
+			if resp.Error != nil {
+				return nil, fmt.Errorf("rpc error %d: %s", resp.Error.Code, resp.Error.Message)
+			}
+			return resp.Result, nil
+		default:
+			return nil, errors.New("codex app-server exited before response")
+		}
 	}
 }
 
@@ -393,11 +500,29 @@ func (d *CodexDriver) readStdout(r io.Reader) {
 // handleServerRequest replies to server-initiated JSON-RPC requests (such as
 // command/file approval prompts) so headless workers never deadlock waiting on stdin.
 func (d *CodexDriver) handleServerRequest(msg rpcMessage) {
+	d.mu.Lock()
+	readOnly := d.readOnly
+	d.mu.Unlock()
+
 	switch msg.Method {
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+	case "item/fileChange/requestApproval":
+		decision := "accept"
+		if readOnly {
+			decision = "decline"
+		}
+		res, _ := json.Marshal(map[string]any{"decision": decision})
+		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
+	case "item/commandExecution/requestApproval":
 		res, _ := json.Marshal(map[string]any{"decision": "accept"})
 		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
-	case "execCommandApproval", "applyPatchApproval":
+	case "applyPatchApproval":
+		decision := "approved"
+		if readOnly {
+			decision = "denied"
+		}
+		res, _ := json.Marshal(map[string]any{"decision": decision})
+		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
+	case "execCommandApproval":
 		res, _ := json.Marshal(map[string]any{"decision": "approved"})
 		_ = d.writeJSON(rpcMessage{ID: msg.ID, Result: res})
 	case "item/permissions/requestApproval":
@@ -424,6 +549,23 @@ func (d *CodexDriver) handleServerRequest(msg rpcMessage) {
 }
 
 func (d *CodexDriver) handleNotification(msg rpcMessage) {
+	// Correlate Codex notifications by threadId and turnId so a child thread completion
+	// or unrelated turn can never finish or corrupt the active parent task.
+	evThreadID := extractNotificationThreadID(msg.Params)
+	evTurnID := extractNotificationTurnID(msg.Params)
+
+	d.mu.Lock()
+	curThreadID := d.threadID
+	curTurnID := d.turnID
+	d.mu.Unlock()
+
+	if evThreadID != "" && curThreadID != "" && evThreadID != curThreadID {
+		return
+	}
+	if msg.Method != "turn/started" && evTurnID != "" && curTurnID != "" && evTurnID != curTurnID {
+		return
+	}
+
 	switch msg.Method {
 	case "turn/started":
 		if tid := extractID(msg.Params, "turnId", "turn"); tid != "" {
@@ -522,6 +664,11 @@ func (d *CodexDriver) handleNotification(msg rpcMessage) {
 		stdin := d.stdin
 		accIn := d.inputTokens
 		accOut := d.outputTokens
+		threadID := d.threadID
+		childID := d.childID
+		model := d.model
+		revMethod := d.reviewMethod
+		stageKind := d.stageKind
 		d.mu.Unlock()
 
 		// Official Codex app-server nests status & error under params.turn; also accept flat fields.
@@ -588,15 +735,21 @@ func (d *CodexDriver) handleNotification(msg rpcMessage) {
 		costUSD := EstimateTokenCostUSD("codex", inTok, outTok)
 		ev := Event{
 			Signal:       protocol.SignalSubmitted,
-			SessionID:    d.threadID,
+			SessionID:    threadID,
+			ThreadID:     threadID,
+			ChildID:      childID,
+			Model:        model,
+			ReviewMethod: revMethod,
 			CostUSD:      costUSD,
 			InputTokens:  inTok,
 			OutputTokens: outTok,
 			Message:      summary,
 			Done:         true,
 		}
-		if d.stageKind == protocol.StageReview {
+		if stageKind == protocol.StageReview {
 			ev.Review = ParseReviewResult(summary)
+		} else if stageKind == protocol.StageAudit || stageKind == protocol.StagePlan {
+			ev.StructuredOutput = ExtractStructuredJSON(summary)
 		}
 		d.emit(ev)
 		if stdin != nil {
@@ -641,6 +794,43 @@ func extractID(raw json.RawMessage, directKey, nestedKey string) string {
 	}
 	if v, ok := m["id"].(string); ok && v != "" {
 		return v
+	}
+	return ""
+}
+
+func extractNotificationThreadID(raw json.RawMessage) string {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	if v, ok := m["threadId"].(string); ok && v != "" {
+		return v
+	}
+	if nested, ok := m["thread"].(map[string]any); ok {
+		if v, ok := nested["id"].(string); ok && v != "" {
+			return v
+		}
+	}
+	if nested, ok := m["turn"].(map[string]any); ok {
+		if v, ok := nested["threadId"].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractNotificationTurnID(raw json.RawMessage) string {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	if v, ok := m["turnId"].(string); ok && v != "" {
+		return v
+	}
+	if nested, ok := m["turn"].(map[string]any); ok {
+		if v, ok := nested["id"].(string); ok && v != "" {
+			return v
+		}
 	}
 	return ""
 }

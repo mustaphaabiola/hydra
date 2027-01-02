@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -63,35 +64,61 @@ func ResolveCLIs(spec string, lookPath func(string) (string, error)) []string {
 	return out
 }
 
+// Capabilities discovers supported execution and review capabilities for a CLI driver.
+func Capabilities(kind string, disableNativeSubagent bool) []string {
+	caps := []string{"fresh_thread", "read_only"}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "codex":
+		caps = append(caps, "steer_ack")
+		envDisabled := strings.EqualFold(strings.TrimSpace(os.Getenv("HYDRA_CODEX_NATIVE_SUBAGENT")), "0") ||
+			strings.EqualFold(strings.TrimSpace(os.Getenv("HYDRA_CODEX_NATIVE_SUBAGENT")), "false")
+		if !disableNativeSubagent && !envDisabled {
+			caps = append(caps, "native_subagent")
+		}
+	}
+	return caps
+}
+
 // TaskContext carries everything a driver needs to start or resume a task turn.
 type TaskContext struct {
-	TaskID            string
-	Title             string
-	Prompt            string
-	StageKind         protocol.StageKind
-	Branch            string
-	BaseBranch        string
-	LastCommitSHA     string
-	PRURL             string
-	SessionID         string
-	Model             string
-	PendingSteers     []string
-	TranscriptHistory []protocol.TranscriptEntry // Transferred across provider handoff/fallback
-	DiffSummary       string                     // Populated for review stages
+	TaskID             string
+	Title              string
+	Prompt             string
+	StageKind          protocol.StageKind
+	Branch             string
+	BaseBranch         string
+	LastCommitSHA      string
+	PinnedSHA          string
+	PRURL              string
+	SessionID          string
+	Model              string
+	ReadOnly           bool
+	ReviewMethod       string
+	Attempt            int
+	AcceptanceCriteria []string
+	TestEvidence       string
+	PendingSteers      []string
+	TranscriptHistory  []protocol.TranscriptEntry // Transferred across provider handoff/fallback (excluded from review/audit)
+	DiffSummary        string                     // Populated for review stages
 }
 
 // Event is a normalized signal/event emitted by a Driver to the Worker Listener (FR-11).
 type Event struct {
-	Signal       protocol.SignalType
-	Message      string
-	SessionID    string
-	CostUSD      float64
-	InputTokens  int64
-	OutputTokens int64
-	RetryAfter   *time.Time
-	Review       *protocol.ReviewResult
-	Done         bool
-	Err          error
+	Signal           protocol.SignalType
+	Message          string
+	SessionID        string
+	ThreadID         string
+	ChildID          string
+	Model            string
+	ReviewMethod     string
+	StructuredOutput string
+	CostUSD          float64
+	InputTokens      int64
+	OutputTokens     int64
+	RetryAfter       *time.Time
+	Review           *protocol.ReviewResult
+	Done             bool
+	Err              error
 }
 
 // Driver is the uniform 4-method interface wrapping every local agent CLI (FR-09).
@@ -139,19 +166,64 @@ func New(kind, binary string, extraArgs []string) Driver {
 	}
 }
 
-// BuildPrompt formats the task prompt with stage-specific instructions (implement vs review).
+// BuildPrompt formats the task prompt with stage-specific instructions (implement, review, audit, plan).
 func BuildPrompt(tc TaskContext) string {
 	var prompt string
-	if tc.StageKind == protocol.StageReview {
-		prompt = "You are acting as a code reviewer for Hydra task " + tc.TaskID + " (" + tc.Title + ").\n" +
-			"Inspect the git diff against base branch '" + tc.BaseBranch + "' on branch '" + tc.Branch + "'.\n" +
-			"Do NOT push commits. End your response with a JSON block containing your verdict:\n" +
+	switch tc.StageKind {
+	case protocol.StageAudit:
+		sha := tc.PinnedSHA
+		if sha == "" {
+			sha = tc.BaseBranch
+		}
+		prompt = "You are running a strictly READ-ONLY whole-repository audit for Hydra task " + tc.TaskID + " (" + tc.Title + ").\n" +
+			"Pinned repository revision: " + sha + " (base branch: " + tc.BaseBranch + ").\n" +
+			"Rules:\n" +
+			"- Inspect the entire repository tree in read-only mode.\n" +
+			"- Do NOT modify files, create branches, create commits, push, merge, or deploy.\n" +
+			"- Do NOT start nested goal loops.\n" +
+			"- End your response with a single fenced JSON block matching this schema:\n" +
+			"```json\n" +
+			"{\"sha\":\"" + sha + "\",\"complete\":true,\"coverage\":\"full tree audited\",\"summary\":\"...\",\"no_material_issues\":false,\"findings\":[{\"id\":\"stable-id\",\"title\":\"...\",\"description\":\"...\",\"severity\":\"critical|high|medium|low\",\"confidence\":\"confirmed|uncertain\",\"file\":\"path/to/file\",\"target_files\":[\"path/to/file\"],\"evidence\":\"...\",\"fix_prompt\":\"...\",\"verify_command\":\"...\",\"introduced_regression\":false}],\"resolved_finding_ids\":[],\"rejected_finding_ids\":[]}\n" +
+			"```\n\n" +
+			"Audit instructions and brief:\n" + tc.Prompt
+
+	case protocol.StagePlan:
+		prompt = "You are running a bounded READ-ONLY planning/evaluation turn for Hydra task " + tc.TaskID + " (" + tc.Title + ").\n" +
+			"Do NOT modify files, create branches, commit, push, or merge.\n" +
+			"Propose bounded, reversible next steps or evaluate whether the objective completion criteria are satisfied.\n" +
+			"End your response with a single fenced JSON block:\n" +
+			"```json\n" +
+			"{\"summary\":\"...\",\"complete\":false,\"blocker\":\"\",\"steps\":[{\"title\":\"...\",\"prompt\":\"...\",\"target_files\":[\"...\"],\"verify_command\":\"...\",\"acceptance_criteria\":[\"...\"]}]}\n" +
+			"```\n\n" +
+			tc.Prompt
+
+	case protocol.StageReview:
+		sha := tc.PinnedSHA
+		if sha == "" {
+			sha = tc.LastCommitSHA
+		}
+		prompt = "You are acting as an isolated READ-ONLY code reviewer for Hydra task " + tc.TaskID + " (" + tc.Title + ").\n" +
+			"Review ONLY the pinned code at commit '" + sha + "' (branch '" + tc.Branch + "' against base '" + tc.BaseBranch + "').\n" +
+			"Rules:\n" +
+			"- Strictly READ-ONLY: do NOT modify files, commit, push, merge, or deploy.\n" +
+			"- Judge independently from source, diff, acceptance criteria, and test evidence.\n" +
+			"- End your response with a JSON block containing your verdict:\n" +
 			"```json\n{\"verdict\": \"APPROVED\" | \"CHANGES_REQUESTED\", \"summary\": \"...\", \"comments\": [{\"file\": \"...\", \"line\": 1, \"comment\": \"...\"}]}\n```\n\n" +
-			"Original task prompt:\n" + tc.Prompt
+			"Task specification:\n" + tc.Prompt
+		if len(tc.AcceptanceCriteria) > 0 {
+			prompt += "\n\nAcceptance criteria:\n"
+			for _, c := range tc.AcceptanceCriteria {
+				prompt += "- " + c + "\n"
+			}
+		}
+		if tc.TestEvidence != "" {
+			prompt += "\n\nTest evidence:\n" + tc.TestEvidence
+		}
 		if tc.DiffSummary != "" {
 			prompt += "\n\nDiff summary:\n" + tc.DiffSummary
 		}
-	} else {
+
+	default:
 		prompt = "Hydra Task " + tc.TaskID + ": " + tc.Title + "\n\n" + tc.Prompt
 		if tc.Branch != "" {
 			prompt += "\n\nWorkspace branch: " + tc.Branch + " (base: " + tc.BaseBranch + ")." +
@@ -160,19 +232,19 @@ func BuildPrompt(tc TaskContext) string {
 		if tc.LastCommitSHA != "" {
 			prompt += "\nNote: Resuming from existing commit " + tc.LastCommitSHA + " on branch " + tc.Branch + "."
 		}
-	}
-	if len(tc.TranscriptHistory) > 0 {
-		prompt += "\n\nPrior conversation history (transferred across provider handoff):\n"
-		for _, entry := range tc.TranscriptHistory {
-			prov := entry.Provider
-			if prov == "" {
-				prov = "agent"
+		if len(tc.TranscriptHistory) > 0 {
+			prompt += "\n\nPrior conversation history (transferred across provider handoff):\n"
+			for _, entry := range tc.TranscriptHistory {
+				prov := entry.Provider
+				if prov == "" {
+					prov = "agent"
+				}
+				content := strings.TrimSpace(entry.Content)
+				if len(content) > 1200 {
+					content = content[:1200] + "..."
+				}
+				prompt += "[" + prov + "/" + entry.Role + "]: " + content + "\n"
 			}
-			content := strings.TrimSpace(entry.Content)
-			if len(content) > 1200 {
-				content = content[:1200] + "..."
-			}
-			prompt += "[" + prov + "/" + entry.Role + "]: " + content + "\n"
 		}
 	}
 	if len(tc.PendingSteers) > 0 {
